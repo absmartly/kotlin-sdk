@@ -123,7 +123,7 @@ class Client private constructor(config: ClientConfig, private val httpClient: H
             }
             if (limit != null && content.size > limit) throw PublishSizeLimit()
             val notification = if (notify && serializer is DefaultContextEventSerializer) {
-                serializer.notification(event, content)
+                serializer.readNotification(content)
             } else event
             content to notification
         }, executor).thenCompose { (content, notification) ->

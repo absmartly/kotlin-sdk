@@ -993,13 +993,15 @@ class Context private constructor(
         }
 
         if (eventHandler is DefaultContextPublisher) {
-            val notifications = if (eventLogger != null) mutableListOf<PublishEvent>() else null
+            val notifications = if (eventLogger != null) ArrayDeque<PublishEvent>() else null
+            val snapshots = notifications?.let { IdentityHashMap<Any, Any>() }
             var accepted = false
             val batches = PublishBatches(
                 event, deferred, eventHandler, checkNotNull(publishExecutor), notifications != null
             ) { batch, notification ->
                 accepted = true
-                notifications?.add(notification)
+                if (snapshots != null) batchSerializer?.prepareNotification(batch, notification, snapshots)
+                notifications?.addLast(notification)
                 batchSerializer?.releaseGoals(batch)
             }
             return batches.publish().whenComplete { _, error ->
@@ -1012,7 +1014,10 @@ class Context private constructor(
                     restore(batches.pending(), batches.retry())
                 }
                 try {
-                    notifications?.forEach { logEvent(ContextEventLogger.EventType.Publish, it) }
+                    snapshots?.clear()
+                    while (!notifications.isNullOrEmpty()) {
+                        logEvent(ContextEventLogger.EventType.Publish, notifications.removeFirst())
+                    }
                 } finally {
                     if (error != null) logEvent(ContextEventLogger.EventType.Error, error)
                 }
@@ -1033,7 +1038,7 @@ class Context private constructor(
         }
     }
 
-    private fun customNotification(batch: PublishEvent): PublishEvent {
+    private fun notification(batch: PublishEvent): PublishEvent {
         val copies = IdentityHashMap<Any, Any>()
         fun copy(input: Any?): Any? {
             val value = input ?: return null
@@ -1136,8 +1141,8 @@ class Context private constructor(
         try {
             val logger = eventLogger ?: return
             val payload = if (type == ContextEventLogger.EventType.Publish && data is PublishEvent &&
-                eventHandler is DefaultContextPublisher && batchSerializer == null) {
-                customNotification(data)
+                eventHandler is DefaultContextPublisher) {
+                notification(data)
             } else data
             logger.handleEvent(this, type, payload)
         } catch (_: Exception) {

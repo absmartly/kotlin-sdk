@@ -966,6 +966,30 @@ class PublishBatchesTest {
     }
 
     @Test
+    fun repeatedNotificationValuesStayIsolatedAndFollowWireEdits() {
+        val bytes = byteArrayOf(7)
+        val seen = CopyOnWriteArrayList<Byte>()
+        val confirmed = CopyOnWriteArrayList<Byte>()
+        inspect = { seen.add(it.at("/attributes/0/value").binaryValue().single()) }
+        respond = {
+            if (it == 3) bytes[0] = 8
+            if (it == 1) 413 else 200
+        }
+        onPublish = { event ->
+            val copy = event.attributes!!.single().value as ByteArray
+            confirmed.add(copy.single())
+            copy[0] = 9
+        }
+        context.setAttribute("data", bytes)
+        repeat(3) { context.track("g$it", null) }
+        context.publish().join()
+        assertEquals(listOf<Byte>(7, 7, 8), seen.drop(1))
+        assertEquals(seen.drop(1), confirmed.toList())
+        assertEquals(listOf(listOf("g0"), listOf("g1"), listOf("g2")), delivered.toList())
+        assertEquals(8, bytes.single().toInt())
+    }
+
+    @Test
     fun notificationPreservesExactNumbersAfterTypeChangingEdits() {
         val decimal = BigDecimal("123456789012345678901234567890.120000")
         val integer = "9".repeat(90).toBigInteger()

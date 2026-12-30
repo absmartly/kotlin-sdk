@@ -31,6 +31,7 @@ import com.fasterxml.jackson.databind.ser.std.StdDelegatingSerializer
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
+import java.util.IdentityHashMap
 import java.util.function.Supplier
 
 class DefaultContextEventSerializer : ContextEventSerializer {
@@ -449,27 +450,27 @@ class DefaultContextEventSerializer : ContextEventSerializer {
             .build())
     }
 
-    internal fun notification(batch: PublishEvent, content: ByteArray): PublishEvent {
-        val accepted = try {
-            reader.readValue(content, PublishEvent::class.java)
-        } catch (_: Exception) {
-            diagnostic()
-            throw IllegalStateException("Failed to read publish notification")
-        }
+    internal fun readNotification(content: ByteArray): PublishEvent = try {
+        reader.readValue(content, PublishEvent::class.java)
+    } catch (_: Exception) {
+        diagnostic()
+        throw IllegalStateException("Failed to read publish notification")
+    }
+
+    internal fun prepareNotification(batch: PublishEvent, accepted: PublishEvent, snapshots: IdentityHashMap<Any, Any>) {
         accepted.attributes?.forEachIndexed { index, attribute ->
-            attribute.value = typedValue(attribute.value, batch.attributes?.get(index)?.value)
+            attribute.value = snapshots.typedValue(attribute.value, batch.attributes?.get(index)?.value)
         }
         accepted.goals?.forEachIndexed { index, goal ->
             val original = batch.goals?.get(index)?.properties
-            goal.properties = goal.properties?.mapValues { (key, value) -> typedValue(value, original?.get(key)) }
+            goal.properties = goal.properties?.mapValues { (key, value) -> snapshots.typedValue(value, original?.get(key)) }
         }
-        return accepted
     }
 
-    private fun typedValue(value: Any?, source: Any?): Any? {
+    private fun IdentityHashMap<Any, Any>.typedValue(value: Any?, source: Any?): Any? {
         val original = if (source is ReplayValue) source.value else source
         if (value == null || original == null) return value
-        return try {
+        val snapshot = try {
             when {
                 original is ByteArray && value is String -> java.util.Base64.getDecoder().decode(value)
                 original is CharArray && value is String -> value.toCharArray()
@@ -503,6 +504,11 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         } catch (_: Exception) {
             value
         }
+        if (snapshot == null || snapshot === original || snapshot is Number || snapshot is Boolean) return snapshot
+        val previous = this[original]
+        if (java.util.Objects.deepEquals(previous, snapshot)) return previous
+        this[original] = snapshot
+        return snapshot
     }
 
     internal fun checkEnvelope(event: PublishEvent) {
