@@ -15,7 +15,7 @@ internal class DeferredEvents(
 
 internal class PublishBatches(
     private val snapshot: PublishEvent,
-    private var previous: DeferredEvents,
+    private val deferred: DeferredEvents,
     private val publisher: DefaultContextPublisher,
     private val delivered: (PublishEvent) -> kotlin.Unit
 ) {
@@ -25,6 +25,7 @@ internal class PublishBatches(
     private val maxCount = (9000 / snapshot.units.orEmpty().size.coerceAtLeast(1)).coerceAtLeast(1)
     private var remoteLimit = maxCount
     private var offset = 0
+    private var retrying = false
     private var consecutiveRejections = 0
     private var firstFailure: Throwable? = null
     private var remoteFailure: Throwable? = null
@@ -33,9 +34,15 @@ internal class PublishBatches(
     private val rejectedGoals = mutableListOf<GoalAchievement>()
     private val result = CompletableFuture<Void>()
 
-    fun pendingExposures() = exposures.drop(offset)
-    fun pendingGoals() = goals.drop((offset - exposures.size).coerceAtLeast(0))
-    fun retry() = DeferredEvents(previous.exposures + rejectedExposures, previous.goals + rejectedGoals)
+    private fun remainingExposures() = exposures.drop(offset)
+    private fun remainingGoals() = goals.drop((offset - exposures.size).coerceAtLeast(0))
+    fun pendingExposures() = if (retrying) emptyList() else remainingExposures()
+    fun pendingGoals() = if (retrying) emptyList() else remainingGoals()
+
+    fun retry(): DeferredEvents {
+        val remaining = if (retrying) DeferredEvents(remainingExposures(), remainingGoals()) else deferred
+        return DeferredEvents(remaining.exposures + rejectedExposures, remaining.goals + rejectedGoals)
+    }
 
     fun publish(): CompletableFuture<Void> {
         next(maxCount)
@@ -43,11 +50,11 @@ internal class PublishBatches(
     }
 
     private fun next(requested: Int) {
-        if (offset == total && previous.size != 0) {
-            exposures = previous.exposures
-            goals = previous.goals
+        if (offset == total && !retrying && deferred.size != 0) {
+            exposures = deferred.exposures
+            goals = deferred.goals
             offset = 0
-            previous = DeferredEvents()
+            retrying = true
         }
         if (offset == total) {
             val failure = firstFailure

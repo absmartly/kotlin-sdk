@@ -188,6 +188,27 @@ class PublishBatchesTest {
     }
 
     @Test
+    fun keepsUnattemptedRetriesBehindFreshEvents() {
+        respond = { if (requests.last().any { it.startsWith("bad") }) 413 else 200 }
+        repeat(4) {
+            context.track("bad$it", null)
+            context.track("ok$it", null)
+        }
+        repeat(2) {
+            assertFailsWith<CompletionException> { context.publish().join() }
+            assertEquals(4, context.pendingCount)
+        }
+        val attempts = requests.size
+        context.track("fresh", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(listOf("fresh"), requests[attempts])
+        assertEquals(4, context.pendingCount)
+        respond = { 200 }
+        context.publish().join()
+        assertEquals((0..3).map { "bad$it" }, requests.last().sorted())
+    }
+
+    @Test
     fun boundsRequestsWhenOnlySingletonsSucceed() {
         respond = { if (requests.last().size > 1) 413 else 200 }
         val names = (1..64).map { "g$it" }
