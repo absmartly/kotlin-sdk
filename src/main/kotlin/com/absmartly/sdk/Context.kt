@@ -4,7 +4,6 @@ import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import java.io.Closeable
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -141,8 +140,9 @@ class Context private constructor(
     private val overrides = ConcurrentHashMap<String, Int>()
     private val cassignments = ConcurrentHashMap<String, Int>()
     private val attributes_ = mutableListOf<Attribute>()
-    private val exposures_ = ConcurrentLinkedQueue<Exposure>()
-    private val achievements_ = ConcurrentLinkedQueue<GoalAchievement>()
+    private val eventLock_ = Any()
+    private var exposures_ = mutableListOf<Exposure>()
+    private var achievements_ = mutableListOf<GoalAchievement>()
     private val hashedUnits_ = ConcurrentHashMap<String, ByteArray>()
     private val assigners_ = ConcurrentHashMap<String, VariantAssigner>()
 
@@ -486,8 +486,10 @@ class Context private constructor(
         lock.lock()
         try {
             checkNotClosed()
-            achievements_.add(achievement)
-            pendingCount_.incrementAndGet()
+            synchronized(eventLock_) {
+                achievements_.add(achievement)
+                pendingCount_.incrementAndGet()
+            }
         } finally {
             lock.unlock()
         }
@@ -512,18 +514,20 @@ class Context private constructor(
         }
         if (won) {
             stopTimers()
+            val earlier = synchronized(eventLock_) { inFlight_.toList() }
             var failure: Throwable? = null
             try {
                 if (pendingCount_.get() > 0) {
-                    flush().join()
+                    flush(finalPublish = true).join()
                 }
             } catch (e: Throwable) {
                 failure = e
             }
-            for (f in inFlight_.toList()) {
+            for (f in earlier) {
                 try {
                     f.join()
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (failure == null) failure = e
                 }
             }
             if (failure != null) {
@@ -868,8 +872,10 @@ class Context private constructor(
                 custom = assignment.custom,
                 audienceMismatch = assignment.audienceMismatch
             ).apply { ruleOverride = assignment.ruleOverride }
-            exposures_.add(exposure)
-            pendingCount_.incrementAndGet()
+            synchronized(eventLock_) {
+                exposures_.add(exposure)
+                pendingCount_.incrementAndGet()
+            }
             publishedExposure = exposure
         } finally {
             lock.unlock()
@@ -877,18 +883,19 @@ class Context private constructor(
         logEvent(ContextEventLogger.EventType.Exposure, publishedExposure)
     }
 
-    private fun flush(): CompletableFuture<Void> {
-        if (pendingCount_.get() <= 0) {
-            return CompletableFuture.completedFuture(null)
-        }
-        // Registered before draining so close() can never miss a publish that has drained but not yet returned.
+    private fun flush(finalPublish: Boolean = false): CompletableFuture<Void> {
         val placeholder = CompletableFuture<Void>()
-        inFlight_.add(placeholder)
+        synchronized(eventLock_) {
+            if (!finalPublish) checkNotClosed()
+            if (pendingCount_.get() == 0) return CompletableFuture.completedFuture(null)
+            inFlight_.add(placeholder)
+        }
         placeholder.whenComplete { _, _ -> inFlight_.remove(placeholder) }
         try {
-            return flushInternal().also { f ->
-                f.whenComplete { _, ex -> if (ex != null) placeholder.completeExceptionally(ex) else placeholder.complete(null) }
+            flushInternal().whenComplete { _, ex ->
+                if (ex != null) placeholder.completeExceptionally(ex) else placeholder.complete(null)
             }
+            return placeholder.copy()
         } catch (e: Throwable) {
             placeholder.completeExceptionally(e)
             throw e
@@ -905,19 +912,16 @@ class Context private constructor(
             com.absmartly.sdk.Unit(type, String(getUnitHash(type, uid), Charsets.US_ASCII))
         }
 
-        val exposureList = mutableListOf<Exposure>()
-        val goalList = mutableListOf<GoalAchievement>()
-
-        while (true) {
-            val e = exposures_.poll() ?: break
-            exposureList.add(e)
+        val exposureList: List<Exposure>
+        val goalList: List<GoalAchievement>
+        synchronized(eventLock_) {
+            if (pendingCount_.get() == 0) return CompletableFuture.completedFuture(null)
+            exposureList = exposures_
+            goalList = achievements_
+            exposures_ = mutableListOf()
+            achievements_ = mutableListOf()
+            pendingCount_.set(0)
         }
-        while (true) {
-            val g = achievements_.poll() ?: break
-            goalList.add(g)
-        }
-        val drained = exposureList.size + goalList.size
-        pendingCount_.addAndGet(-drained)
 
         val attrList = synchronized(attributes_) {
             if (attributes_.isEmpty()) null else attributes_.toList()
@@ -953,32 +957,32 @@ class Context private constructor(
             attributes = publishedAttributes
         )
 
-        // Like the JavaScript SDK, the publish event is logged once the batch is delivered.
-        if (eventHandler != null) {
-            val requeue = { exception: Throwable ->
-                for (exposure in exposureList) {
-                    exposures_.add(exposure)
-                }
-                for (goal in goalList) {
-                    achievements_.add(goal)
-                }
-                pendingCount_.addAndGet(drained)
-                logEvent(ContextEventLogger.EventType.Error, exception)
+        fun restore(exposures: List<Exposure>, goals: List<GoalAchievement>, error: Throwable) {
+            synchronized(eventLock_) {
+                exposures_.addAll(0, exposures)
+                achievements_.addAll(0, goals)
+                pendingCount_.addAndGet(exposures.size + goals.size)
             }
-            val future = try {
-                eventHandler.publish(this, event)
-            } catch (e: Exception) {
-                requeue(e)
-                return CompletableFuture<Void>().also { it.completeExceptionally(e) }
-            }
-            val tracked = future.whenComplete { _, exception ->
-                if (exception != null) requeue(exception) else logEvent(ContextEventLogger.EventType.Publish, event)
-            }
-            return tracked
+            logEvent(ContextEventLogger.EventType.Error, error)
         }
 
-        logEvent(ContextEventLogger.EventType.Publish, event)
-        return CompletableFuture.completedFuture(null)
+        if (eventHandler is DefaultContextPublisher) {
+            val batches = PublishBatches(event, eventHandler) { logEvent(ContextEventLogger.EventType.Publish, it) }
+            return batches.publish().whenComplete { _, error ->
+                if (error != null) restore(batches.pendingExposures(), batches.pendingGoals(), error)
+            }
+        }
+
+        val future: CompletableFuture<Void> = try {
+            if (eventHandler == null) CompletableFuture.completedFuture(null)
+            else checkNotNull(eventHandler.publish(this, event))
+        } catch (error: Exception) {
+            CompletableFuture.failedFuture<Void>(error)
+        }
+        return future.whenComplete { _, error ->
+            if (error != null) restore(exposureList, goalList, error)
+            else logEvent(ContextEventLogger.EventType.Publish, event)
+        }
     }
 
     private fun getUnitHash(unitType: String, uid: Any): ByteArray {

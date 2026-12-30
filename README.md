@@ -427,6 +427,10 @@ context.publish().get()
 
 `publish()` returns a `CompletableFuture<Void>`; wait on it (`get()`/`join()`) or chain on it before relying on the events having been sent.
 
+The default publisher sends the events from each flush in sequential requests. Each request targets at most 9 MiB of UTF-8 JSON and 9,000 messages after multiplying the event count by the number of units. A single event can use up to 10 MiB including the shared attributes and units.
+
+HTTP 413 splits a request. If one event is too large, it stays pending while the publisher tries later events. Two consecutive single-event HTTP 413 responses stop the flush. The future fails if any event remains undelivered. A later publish retries only unconfirmed events, so an ambiguous network failure can still cause duplicates. Custom publishers continue to receive one snapshot per flush.
+
 ### Closing
 
 The `close()` method will ensure all events have been published to the A/B Smartly collector, like `publish()`, and will also "seal" the context, throwing an `IllegalStateException` if any method that could generate an event is called.
@@ -500,7 +504,7 @@ val context = sdk.createContextWith(
 | `Error`    | `Context` receives an error                                | `Throwable` object                     |
 | `Ready`    | `Context` turns ready                                      | `ContextData` used to initialize       |
 | `Refresh`  | `Context.refresh()` method succeeds                        | `ContextData` used to refresh          |
-| `Publish`  | `Context.publish()` method succeeds                        | `PublishEvent` sent to collector       |
+| `Publish`  | The collector accepts a batch                             | `PublishEvent` sent to collector       |
 | `Exposure` | `Context.getTreatment()` succeeds on first exposure        | `Exposure` enqueued for publishing     |
 | `Goal`     | `Context.track()` method succeeds                          | `GoalAchievement` enqueued for publishing |
 | `Close`    | `Context.close()` method succeeds the first time           | `null`                                 |

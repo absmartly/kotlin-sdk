@@ -1,0 +1,153 @@
+package com.absmartly.sdk
+
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.sun.net.httpserver.HttpServer
+import java.net.InetSocketAddress
+import java.util.concurrent.CompletionException
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+
+class PublishBatchesTest {
+    private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+    private val mapper = ObjectMapper()
+    private val requests = CopyOnWriteArrayList<List<String>>()
+    private val sizes = CopyOnWriteArrayList<Int>()
+    @Volatile private var respond: (Int) -> Int = { 200 }
+    private val sdk = ABsmartly.builder()
+        .endpoint("http://127.0.0.1:${server.address.port}")
+        .apiKey("test").application("app").environment("test").build()
+    private val context = sdk.createContextWith(
+        ContextConfig.create().setPublishDelay(-1).setUnit("user", "1").setUnit("session", "2"),
+        ContextData()
+    )
+
+    init {
+        server.createContext("/context") { exchange ->
+            val bytes = exchange.requestBody.readBytes()
+            val json = mapper.readTree(bytes)
+            sizes.add(bytes.size)
+            requests.add(listOf("exposures", "goals").flatMap { key -> json.path(key).map { it["name"].asText() } })
+            val status = if (bytes.size > 10 * 1024 * 1024) 413 else respond(requests.size)
+            val body = if (status == 413) "<html>too large</html>" else "{}"
+            exchange.sendResponseHeaders(status, body.length.toLong())
+            exchange.responseBody.use { it.write(body.toByteArray()) }
+        }
+        server.start()
+    }
+
+    @AfterTest
+    fun stop() {
+        server.stop(0)
+        sdk.close()
+    }
+
+    @Test
+    fun drainsRetainedUtf8GoalsAfterOutage() {
+        respond = { if (it <= 2) 401 else 200 }
+        val payload = mapOf("text" to "界".repeat(1_200_000))
+        for (i in 1..2) {
+            context.track("g$i", payload)
+            assertFailsWith<CompletionException> { context.publish().join() }
+            assertEquals(i, context.pendingCount)
+        }
+        context.track("g3", payload)
+        context.track("g4", payload)
+        context.publish().join()
+        assertEquals(listOf(listOf("g1", "g2"), listOf("g3", "g4")), requests.drop(2))
+        assertTrue(sizes.all { it <= 9 * 1024 * 1024 })
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun countsUnitFanoutAndExposures() {
+        context.getTreatment("exposure")
+        repeat(4500) { context.track("g$it", null) }
+        context.publish().join()
+        assertEquals(listOf(4500, 1), requests.map { it.size })
+        assertEquals("exposure", requests.first().first())
+        assertEquals(listOf("g4499"), requests.last())
+    }
+
+    @Test
+    fun splitsOn413AndRestoresOnlyUnconfirmedBeforeConcurrentTracking() {
+        respond = {
+            when (it) {
+                1 -> 413
+                3 -> {
+                    context.track("new", null)
+                    401
+                }
+                else -> 200
+            }
+        }
+        context.getTreatment("exposure")
+        listOf("a", "b", "c").forEach { context.track(it, null) }
+        val failure = assertFailsWith<CompletionException> { context.publish().join() }
+        assertTrue(failure.cause!!.message!!.contains("401"))
+        assertEquals(3, context.pendingCount)
+        context.publish().join()
+        assertEquals(listOf(listOf("exposure", "a", "b", "c"), listOf("exposure", "a"), listOf("b", "c"), listOf("b", "c", "new")), requests.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun retainsRejectedSingletonAndStillDeliversValidEvents() {
+        respond = { if (it <= 2) 413 else 200 }
+        context.track("bad", null)
+        context.track("ok", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        context.publish().join()
+        assertEquals(listOf(listOf("bad", "ok"), listOf("bad"), listOf("ok"), listOf("bad")), requests.toList())
+    }
+
+    @Test
+    fun stopsAfterTwoConsecutiveRemoteSingletonRejections() {
+        respond = { 413 }
+        repeat(8) { context.track("g$it", null) }
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(listOf(8, 4, 2, 1, 1), requests.map { it.size })
+        assertEquals(8, context.pendingCount)
+    }
+
+    @Test
+    fun skipsLocalOversizeAndAllowsSingleEventBetweenNineAndTenMiB() {
+        context.track("bad", mapOf("text" to "x".repeat(10 * 1024 * 1024)))
+        context.track("large", mapOf("text" to "x".repeat(9 * 1024 * 1024)))
+        context.track("ok", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(listOf(listOf("large"), listOf("ok")), requests.toList())
+        assertTrue(sizes.first() in 9 * 1024 * 1024 + 1..10 * 1024 * 1024)
+        assertEquals(1, context.pendingCount)
+    }
+
+    @Test
+    fun conservesEventsAcrossSeededFailures() {
+        val random = java.util.Random(20261230)
+        val accepted = CopyOnWriteArrayList<String>()
+        respond = {
+            val status = listOf(413, 401, 200)[random.nextInt(3)]
+            if (status == 200) accepted.addAll(requests.last())
+            status
+        }
+        for (i in 1..12) {
+            context.track("event-$i", null)
+            try {
+                context.publish().join()
+            } catch (error: CompletionException) {
+                assertTrue(error.cause!!.message!!.startsWith("HTTP 401") || error.cause!!.message!!.startsWith("HTTP 413"))
+            }
+            assertEquals(i, accepted.size + context.pendingCount)
+        }
+        respond = {
+            accepted.addAll(requests.last())
+            200
+        }
+        context.publish().join()
+        assertEquals((1..12).map { "event-$it" }.sorted(), accepted.sorted())
+    }
+}
