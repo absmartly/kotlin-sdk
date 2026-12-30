@@ -143,6 +143,7 @@ class Context private constructor(
     private val eventLock_ = Any()
     private var exposures_ = mutableListOf<Exposure>()
     private var achievements_ = mutableListOf<GoalAchievement>()
+    private var deferred_ = DeferredEvents()
     private val hashedUnits_ = ConcurrentHashMap<String, ByteArray>()
     private val assigners_ = ConcurrentHashMap<String, VariantAssigner>()
 
@@ -163,7 +164,7 @@ class Context private constructor(
     @Volatile private var refreshTask_: ScheduledFuture<*>? = null
 
     @Volatile private var scheduledRefresh_: CompletableFuture<Void>? = null
-    private val inFlight_: MutableSet<CompletableFuture<Void>> = ConcurrentHashMap.newKeySet()
+    private val inFlight_ = mutableSetOf<CompletableFuture<Void>>()
     private val refreshSeq_ = java.util.concurrent.atomic.AtomicLong(0)
     private val refreshLock_ = Any()
     private var appliedRefreshSeq_ = 0L
@@ -890,7 +891,7 @@ class Context private constructor(
             if (pendingCount_.get() == 0) return CompletableFuture.completedFuture(null)
             inFlight_.add(placeholder)
         }
-        placeholder.whenComplete { _, _ -> inFlight_.remove(placeholder) }
+        placeholder.whenComplete { _, _ -> synchronized(eventLock_) { inFlight_.remove(placeholder) } }
         try {
             flushInternal().whenComplete { _, ex ->
                 if (ex != null) placeholder.completeExceptionally(ex) else placeholder.complete(null)
@@ -914,10 +915,13 @@ class Context private constructor(
 
         val exposureList: List<Exposure>
         val goalList: List<GoalAchievement>
+        val deferred: DeferredEvents
         synchronized(eventLock_) {
             if (pendingCount_.get() == 0) return CompletableFuture.completedFuture(null)
             exposureList = exposures_
             goalList = achievements_
+            deferred = deferred_
+            deferred_ = DeferredEvents()
             exposures_ = mutableListOf()
             achievements_ = mutableListOf()
             pendingCount_.set(0)
@@ -936,7 +940,9 @@ class Context private constructor(
             val stamp = minOf(
                 publishedAt,
                 exposureList.minOfOrNull { it.exposedAt } ?: publishedAt,
-                goalList.minOfOrNull { it.achievedAt } ?: publishedAt
+                goalList.minOfOrNull { it.achievedAt } ?: publishedAt,
+                deferred.exposures.minOfOrNull { it.exposedAt } ?: publishedAt,
+                deferred.goals.minOfOrNull { it.achievedAt } ?: publishedAt
             )
             buildList {
                 fun addSystem(name: String, value: Any?) {
@@ -957,19 +963,20 @@ class Context private constructor(
             attributes = publishedAttributes
         )
 
-        fun restore(exposures: List<Exposure>, goals: List<GoalAchievement>, error: Throwable) {
+        fun restore(exposures: List<Exposure>, goals: List<GoalAchievement>, error: Throwable, retry: DeferredEvents = DeferredEvents()) {
             synchronized(eventLock_) {
                 exposures_.addAll(0, exposures)
                 achievements_.addAll(0, goals)
-                pendingCount_.addAndGet(exposures.size + goals.size)
+                deferred_ = DeferredEvents(retry.exposures + deferred_.exposures, retry.goals + deferred_.goals)
+                pendingCount_.addAndGet(exposures.size + goals.size + retry.size)
             }
             logEvent(ContextEventLogger.EventType.Error, error)
         }
 
         if (eventHandler is DefaultContextPublisher) {
-            val batches = PublishBatches(event, eventHandler) { logEvent(ContextEventLogger.EventType.Publish, it) }
+            val batches = PublishBatches(event, deferred, eventHandler) { logEvent(ContextEventLogger.EventType.Publish, it) }
             return batches.publish().whenComplete { _, error ->
-                if (error != null) restore(batches.pendingExposures(), batches.pendingGoals(), error)
+                if (error != null) restore(batches.pendingExposures(), batches.pendingGoals(), error, batches.retry())
             }
         }
 

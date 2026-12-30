@@ -6,25 +6,36 @@ import java.util.concurrent.CompletionException
 internal class PublishSizeLimit : Exception("Publish request exceeds the collector body limit")
 internal class PublishRejected(message: String) : Exception(message)
 
+internal class DeferredEvents(
+    val exposures: List<Exposure> = emptyList(),
+    val goals: List<GoalAchievement> = emptyList()
+) {
+    val size = exposures.size + goals.size
+}
+
 internal class PublishBatches(
     private val snapshot: PublishEvent,
+    private var previous: DeferredEvents,
     private val publisher: DefaultContextPublisher,
     private val delivered: (PublishEvent) -> kotlin.Unit
 ) {
-    private val exposures = snapshot.exposures.orEmpty()
-    private val goals = snapshot.goals.orEmpty()
-    private val total = exposures.size + goals.size
+    private var exposures = snapshot.exposures.orEmpty()
+    private var goals = snapshot.goals.orEmpty()
+    private val total get() = exposures.size + goals.size
     private val maxCount = (9000 / snapshot.units.orEmpty().size.coerceAtLeast(1)).coerceAtLeast(1)
     private var remoteLimit = maxCount
     private var offset = 0
     private var consecutiveRejections = 0
     private var firstFailure: Throwable? = null
+    private var remoteFailure: Throwable? = null
+    private var attemptsLeft = 32
     private val rejectedExposures = mutableListOf<Exposure>()
     private val rejectedGoals = mutableListOf<GoalAchievement>()
     private val result = CompletableFuture<Void>()
 
-    fun pendingExposures() = rejectedExposures + exposures.drop(offset)
-    fun pendingGoals() = rejectedGoals + goals.drop((offset - exposures.size).coerceAtLeast(0))
+    fun pendingExposures() = exposures.drop(offset)
+    fun pendingGoals() = goals.drop((offset - exposures.size).coerceAtLeast(0))
+    fun retry() = DeferredEvents(previous.exposures + rejectedExposures, previous.goals + rejectedGoals)
 
     fun publish(): CompletableFuture<Void> {
         next(maxCount)
@@ -32,10 +43,22 @@ internal class PublishBatches(
     }
 
     private fun next(requested: Int) {
+        if (offset == total && previous.size != 0) {
+            exposures = previous.exposures
+            goals = previous.goals
+            offset = 0
+            previous = DeferredEvents()
+        }
         if (offset == total) {
             val failure = firstFailure
             if (failure == null) result.complete(null) else result.completeExceptionally(failure)
             return
+        }
+        remoteFailure?.let {
+            if (attemptsLeft-- == 0) {
+                result.completeExceptionally(it)
+                return
+            }
         }
         val width = minOf(requested, remoteLimit, total - offset)
         val end = offset + width
@@ -69,6 +92,7 @@ internal class PublishBatches(
 
     private fun failed(width: Int, error: Throwable) {
         val remote = error is PublishRejected
+        if (remote) remoteFailure = error
         if (!remote && error !is PublishSizeLimit) {
             result.completeExceptionally(error)
         } else if (width > 1) {

@@ -169,4 +169,35 @@ class PublishBatchesTest {
             assertEquals(limit, sizes.last())
         }
     }
+
+    @Test
+    fun retriesRejectedEventsAfterUnsentAndNewEvents() {
+        respond = { if (requests.last().any { it.startsWith("bad") }) 413 else 200 }
+        context.getTreatment("bad exposure")
+        context.track("bad goal", null)
+        context.track("good", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        val attempts = requests.size
+        context.track("new", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(listOf("good", "new"), requests[attempts])
+        assertEquals(2, context.pendingCount)
+        respond = { 200 }
+        context.close()
+        assertEquals(listOf("bad exposure", "bad goal"), requests.last())
+    }
+
+    @Test
+    fun boundsRequestsWhenOnlySingletonsSucceed() {
+        respond = { if (requests.last().size > 1) 413 else 200 }
+        val names = (1..64).map { "g$it" }
+        names.forEach { context.track(it, null) }
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(33, requests.size)
+        val accepted = requests.filter { it.size == 1 }.flatten()
+        assertEquals(names.size - accepted.size, context.pendingCount)
+        respond = { 200 }
+        context.publish().join()
+        assertEquals(names, accepted + requests.last())
+    }
 }
