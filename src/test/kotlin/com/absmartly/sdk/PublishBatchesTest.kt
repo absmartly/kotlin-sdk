@@ -950,6 +950,46 @@ class PublishBatchesTest {
     }
 
     @Test
+    fun interruptedOneShotSourceSurvivesEarlierRepeatableInterruption() {
+        val large = "x".repeat(11 * 1024 * 1024)
+        val repeatable = mutableListOf("first")
+        val item = mutableListOf(large)
+        val reads = mutableListOf<Int>()
+        val values = linkedMapOf(
+            "c" to Iterable { repeatable.iterator().also { reads.add(repeatable.single().length) } },
+            "a" to listOf("before", item, "after").iterator().asSequence()
+        )
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        val tasks = mutableListOf<Runnable>()
+        val config = clientConfig().setExecutor(Executor { if (tasks.size < 2) tasks.add(it) else it.run() })
+        ABsmartly.create(ABSmartlyConfig.create().setClient(Client.create(config))).use { sdk ->
+            val ctx = sdk.createContextWith(ContextConfig.create().setUnit("user", "1").setPublishDelay(-1), ContextData())
+            ctx.setAttribute("values", values)
+            ctx.track("first", null)
+            val first = ctx.publish()
+            ctx.track("second", null)
+            val second = ctx.publish()
+            tasks[0].run()
+            val firstFailure = assertFailsWith<CompletionException> { first.join() }
+            assertEquals("Publish metadata exceeds the collector body limit", firstFailure.cause?.message)
+            repeatable[0] = large
+            tasks[1].run()
+            val secondFailure = assertFailsWith<CompletionException> { second.join() }
+            assertEquals("Publish metadata exceeds the collector body limit", secondFailure.cause?.message)
+            assertEquals(listOf("first".length, large.length), reads)
+            assertEquals(2, ctx.pendingCount)
+            assertTrue(requests.isEmpty())
+            repeatable[0] = "changed"
+            item[0] = "small"
+            ctx.publish().join()
+            assertEquals(listOf("""{"c":["changed"],"a":["before",["small"],"after"]}"""), seen.toList())
+            assertEquals(listOf(listOf("second", "first")), requests.toList())
+            assertEquals(0, ctx.pendingCount)
+        }
+    }
+
+    @Test
     fun interruptedOneShotSourceSurvivesIntermediateFlushWithoutIt() {
         val item = mutableListOf("x".repeat(11 * 1024 * 1024))
         val source = listOf("before", item, "after").iterator().asSequence()

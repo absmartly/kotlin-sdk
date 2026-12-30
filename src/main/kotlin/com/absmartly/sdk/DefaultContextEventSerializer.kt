@@ -163,10 +163,12 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         override fun equals(other: Any?) = this === other || other is ReplayKey && get()?.let { it === other.get() } == true
     }
 
+    private class Read(val position: String, val iterator: Iterator<*>)
+
     private class Records {
         val opened = mutableMapOf<ReplayKey, History>()
         val histories = mutableMapOf<ReplayKey, History>()
-        var interrupted = emptyMap<History, Iterator<*>>()
+        val interrupted = mutableMapOf<History, Read>()
 
         fun history(source: Iterator<*>) = histories.getOrPut(ReplayKey(source)) { History() }
     }
@@ -180,31 +182,39 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         var objectIds = 0
         var fields: MutableMap<ReplayKey, MutableMap<ReplayField, String>>? = null
         private val sources = mutableMapOf<ReplayKey, Iterator<*>>()
-        var oversized = false
+        private val reads = mutableMapOf<History, Read>()
+        private var oversized = false
 
         fun nextFlush() = ReplayValue(value, records)
 
-        fun source(value: Any, create: () -> Iterator<*>): Iterator<*> {
+        fun position(gen: JsonGenerator?): String? {
+            val context = gen?.outputContext ?: return null
+            return if (context.inArray()) "${context.parent.pathAsPointer()}/${context.entryCount}" else context.pathAsPointer().toString()
+        }
+
+        fun source(value: Any, position: String?, create: () -> Iterator<*>): Iterator<*> {
             val key = ReplayKey(value)
             val cached = sources[key]
-            if (cached != null && records.history(cached).failure == null) return cached
-            val opened = try {
+            val opened = cached ?: try {
                 create()
             } catch (consumed: IllegalStateException) {
                 val history = records.opened[key] ?: throw consumed
-                val replay = records.interrupted[history] ?: history.reopen()
+                val replay = records.interrupted[history]?.iterator ?: history.reopen()
                 records.histories[ReplayKey(replay)] = history
                 replay
             }
             val history = records.history(opened)
-            records.opened[key] = history
-            sources[key] = opened
+            if (cached == null) {
+                records.opened[key] = history
+                sources[key] = opened
+            }
+            if (position != null) reads[history] = Read(position, opened)
             return opened
         }
 
         fun cursor(source: Iterator<*>): Iterator<*> = records.history(source).cursor(source)
 
-        fun reject() {
+        fun reject() = synchronized(records) {
             oversized = true
             encoded = null
             fields?.values?.forEach { properties -> properties.keys.removeIf { !it.lazySource } }
@@ -220,7 +230,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
             sources.clear()
             records.histories.clear()
             records.opened.clear()
-            records.interrupted = emptyMap()
+            records.interrupted.clear()
         }
 
         fun write(gen: JsonGenerator, provider: SerializerProvider, property: BeanProperty?) = synchronized(records) {
@@ -246,10 +256,18 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 }
             } finally {
                 provider.setAttribute(key, parent)
-                if (sources.isNotEmpty() || records.interrupted.isNotEmpty()) {
-                    val interrupted = sources.values.filter { !records.history(it).complete }.associateBy(records::history)
-                    records.interrupted = interrupted.ifEmpty { records.interrupted.filterKeys { !it.complete && it.failure == null } }
+                if (records.interrupted.isNotEmpty()) {
+                    val visited = reads.values.mapTo(mutableSetOf()) { it.position }
+                    val live = records.opened.values.toSet()
+                    records.interrupted.entries.removeIf { (history, read) ->
+                        read.position in visited || history !in live || history.complete || history.failure != null
+                    }
                 }
+                for ((history, read) in reads) {
+                    if (!history.complete && history.failure == null) records.interrupted[history] = read
+                }
+                reads.clear()
+                sources.values.removeIf { records.history(it).failure != null }
             }
         }
     }
@@ -298,33 +316,35 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         override fun createContextual(provider: SerializerProvider, property: BeanProperty?) =
             SequenceSerializer(delegate.createContextual(provider, property) as StdDelegatingSerializer)
 
-        private fun replay(value: Any, provider: SerializerProvider): Any {
+        private fun replay(value: Any, provider: SerializerProvider, gen: JsonGenerator? = null): Any {
             val wrapper = provider.getAttribute(ReplayValue::class.java) as? ReplayValue ?: return value
             val sequence = value as Sequence<*>
-            return Sequence { wrapper.source(sequence, sequence::iterator) }
+            val position = wrapper.position(gen)
+            return Sequence { wrapper.source(sequence, position, sequence::iterator) }
         }
 
         override fun isEmpty(provider: SerializerProvider, value: Any) = delegate.isEmpty(provider, replay(value, provider))
 
         override fun serialize(value: Any, gen: JsonGenerator, provider: SerializerProvider) =
-            delegate.serialize(replay(value, provider), gen, provider)
+            delegate.serialize(replay(value, provider, gen), gen, provider)
 
         override fun serializeWithType(value: Any, gen: JsonGenerator, provider: SerializerProvider, type: TypeSerializer) =
-            delegate.serializeWithType(replay(value, provider), gen, provider, type)
+            delegate.serializeWithType(replay(value, provider, gen), gen, provider, type)
     }
 
     private class ReplaySequenceSerializer<T : Any>(
         private val delegate: AsArraySerializerBase<T>,
         private val contents: (T, JsonGenerator, SerializerProvider) -> kotlin.Unit,
-        private val replay: (ReplayValue, T) -> T
+        private val replay: (ReplayValue, T, JsonGenerator?) -> T
     ) : JsonSerializer<T>(), ContextualSerializer {
         companion object {
             fun wrap(serializer: JsonSerializer<*>): JsonSerializer<*> = when (serializer) {
-                is IteratorSerializer -> ReplaySequenceSerializer(serializer, serializer::serializeContents) { wrapper, value ->
+                is IteratorSerializer -> ReplaySequenceSerializer(serializer, serializer::serializeContents) { wrapper, value, _ ->
                     wrapper.cursor(value)
                 }
-                is IterableSerializer -> ReplaySequenceSerializer(serializer, serializer::serializeContents) { wrapper, value ->
-                    Iterable { wrapper.cursor(wrapper.source(value, value::iterator)) }
+                is IterableSerializer -> ReplaySequenceSerializer(serializer, serializer::serializeContents) { wrapper, value, gen ->
+                    val position = wrapper.position(gen)
+                    Iterable { wrapper.cursor(wrapper.source(value, position, value::iterator)) }
                 }
                 else -> serializer
             }
@@ -333,20 +353,21 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         override fun createContextual(provider: SerializerProvider, property: BeanProperty?) =
             wrap(delegate.createContextual(provider, property))
 
-        private fun cursor(value: T, provider: SerializerProvider): T {
+        private fun cursor(value: T, provider: SerializerProvider, gen: JsonGenerator? = null): T {
             val wrapper = provider.getAttribute(ReplayValue::class.java) as? ReplayValue ?: return value
-            return replay(wrapper, value)
+            return replay(wrapper, value, gen)
         }
 
         override fun isEmpty(provider: SerializerProvider, value: T) = delegate.isEmpty(provider, cursor(value, provider))
 
         override fun serialize(value: T, gen: JsonGenerator, provider: SerializerProvider) =
-            delegate.serialize(cursor(value, provider), gen, provider)
+            delegate.serialize(cursor(value, provider, gen), gen, provider)
 
         override fun serializeWithType(value: T, gen: JsonGenerator, provider: SerializerProvider, type: TypeSerializer) {
+            val replayed = cursor(value, provider, gen)
             val id = type.writeTypePrefix(gen, type.typeId(value, JsonToken.START_ARRAY))
             gen.assignCurrentValue(value)
-            contents(cursor(value, provider), gen, provider)
+            contents(replayed, gen, provider)
             type.writeTypeSuffix(gen, id)
         }
     }
@@ -376,7 +397,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         try {
             writeBatch(minimum, MAX_PUBLISH_BYTES)
         } catch (_: PublishSizeLimit) {
-            event.attributes?.forEach { (it.value as? ReplayValue)?.oversized = true }
+            event.attributes?.forEach { (it.value as? ReplayValue)?.reject() }
             diagnostic()
             throw IllegalStateException("Publish metadata exceeds the collector body limit")
         }
