@@ -56,7 +56,6 @@ internal class PublishBatches(
             postponed = DeferredEvents(remainingExposures(), remainingGoals())
             if (remaining != 0 && firstFailure == null) firstFailure = remoteFailure
             consecutiveRejections = 0
-            if (attemptsLeft == 2) remoteLimit = 1
             exposures = deferred.exposures
             goals = deferred.goals
             exposureOffset = 0
@@ -67,6 +66,7 @@ internal class PublishBatches(
             if (failure == null) result.complete(null) else result.completeExceptionally(failure)
             return
         }
+        if (postponed != null && attemptsLeft <= 2) remoteLimit = 1
         remoteFailure?.let {
             if (attemptsLeft-- == 0) {
                 result.completeExceptionally(it)

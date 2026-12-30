@@ -362,6 +362,40 @@ class PublishBatchesTest {
     }
 
     @Test
+    fun deliversNewGoalsBetweenRejectedExposures() {
+        respond = { if (requests.last().any { it.startsWith("bad") }) 413 else 200 }
+        context.getTreatment("bad1")
+        context.getTreatment("bad2")
+        context.track("valid", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(listOf("valid"), delivered.flatten())
+        assertEquals(2, context.pendingCount)
+    }
+
+    @Test
+    fun reachesIndividualRetriesWhenSplittingNearlyExhaustsTheBudget() {
+        respond = { 413 }
+        repeat(4) {
+            context.track("old-a$it", null)
+            context.track("old-b$it", null)
+            assertFailsWith<CompletionException> { context.publish().join() }
+        }
+        val start = requests.size
+        respond = {
+            val batch = requests.last()
+            if (batch.any { it.startsWith("bad") } || (batch.size > 1 && batch.first().startsWith("old"))) 413 else 200
+        }
+        repeat(32) {
+            val name = if (it in setOf(3, 7, 12, 24)) "bad$it" else "valid$it"
+            context.track(name, null)
+        }
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertTrue(requests.size - start <= 33)
+        assertTrue(delivered.flatten().any { it.startsWith("old") })
+        assertEquals(40, delivered.flatten().size + context.pendingCount)
+    }
+
+    @Test
     fun reservesRecoveryAttemptsBeforeTheBudgetRunsOut() {
         respond = { 413 }
         context.track("recovering", null)
