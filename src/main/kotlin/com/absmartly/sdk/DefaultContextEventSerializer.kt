@@ -60,38 +60,46 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         override fun equals(other: Any?) = this === other || other is ReplayKey && get()?.let { it === other.get() } == true
     }
 
-    private class ReplayValue(val value: Any) {
-        private var histories: MutableMap<ReplayKey, History>? = null
-        private var sources: MutableMap<ReplayKey, Iterator<*>>? = null
+    private class Records {
+        var histories: MutableMap<ReplayKey, History>? = null
+    }
+
+    private class ReplayValue(
+        val value: Any,
+        private val records: Records = Records(),
+        private val previous: Map<ReplayKey, Iterator<*>>? = null
+    ) {
+        @Volatile private var sources: MutableMap<ReplayKey, Iterator<*>>? = null
+
+        fun nextFlush(): ReplayValue = sources?.let { ReplayValue(value, records, it) } ?: this
 
         fun source(value: Any, create: () -> Iterator<*>): Iterator<*> {
             val cache = sources ?: mutableMapOf<ReplayKey, Iterator<*>>().also { sources = it }
             val key = ReplayKey(value)
-            val source = try {
-                create()
-            } catch (consumed: IllegalStateException) {
-                return cache[key] ?: throw consumed
+            return cache.getOrPut(key) {
+                try {
+                    create()
+                } catch (consumed: IllegalStateException) {
+                    previous?.get(key) ?: throw consumed
+                }
             }
-            cache[key] = source
-            return source
         }
 
         fun cursor(source: Iterator<*>): Iterator<*> {
-            val cache = histories ?: mutableMapOf<ReplayKey, History>().also { histories = it }
+            val cache = records.histories ?: mutableMapOf<ReplayKey, History>().also { records.histories = it }
             return cache.getOrPut(ReplayKey(source)) { History() }.cursor(source)
         }
 
-        @Synchronized
-        fun write(gen: JsonGenerator, provider: SerializerProvider, property: BeanProperty?) {
+        fun write(gen: JsonGenerator, provider: SerializerProvider, property: BeanProperty?) = synchronized(records) {
             sources?.keys?.removeIf { it.get() == null }
-            histories?.keys?.removeIf { it.get() == null }
+            records.histories?.keys?.removeIf { it.get() == null }
             val key = ReplayValue::class.java
-            val previous = provider.getAttribute(key)
+            val parent = provider.getAttribute(key)
             provider.setAttribute(key, this)
             try {
                 provider.findValueSerializer(value.javaClass, property).serialize(value, gen, provider)
             } finally {
-                provider.setAttribute(key, previous)
+                provider.setAttribute(key, parent)
             }
         }
     }
@@ -188,6 +196,12 @@ class DefaultContextEventSerializer : ContextEventSerializer {
     internal fun replayable(value: Any?): Any? = when (value) {
         null, is String, is Boolean, is Int, is Long, is Double, is Float, is Byte, is Short -> value
         else -> ReplayValue(value)
+    }
+
+    internal fun nextFlush(attribute: Attribute): Attribute {
+        val wrapper = attribute.value as? ReplayValue ?: return attribute
+        val next = wrapper.nextFlush()
+        return if (next === wrapper) attribute else Attribute(attribute.name, next, attribute.setAt)
     }
 
     internal fun notificationValue(value: Any?): Any? = if (value is ReplayValue) value.value else value

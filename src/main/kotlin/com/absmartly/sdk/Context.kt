@@ -984,7 +984,15 @@ class Context private constructor(
             val notifications = if (eventLogger != null) mutableListOf<PublishEvent>() else null
             val batches = PublishBatches(event, deferred, eventHandler, checkNotNull(publishExecutor)) { notifications?.add(it) }
             return batches.publish().whenComplete { _, error ->
-                if (error != null) restore(batches.pending(), batches.retry())
+                if (error != null) {
+                    restore(batches.pending(), batches.retry())
+                } else if (batchSerializer != null && attrList != null) {
+                    synchronized(attributes_) {
+                        attrList.forEachIndexed { index, attribute ->
+                            if (wireAttributes[index] === attribute) wireAttributes[index] = batchSerializer.nextFlush(attribute)
+                        }
+                    }
+                }
                 try {
                     notifications?.forEach { logEvent(ContextEventLogger.EventType.Publish, it) }
                 } finally {

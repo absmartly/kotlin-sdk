@@ -436,6 +436,34 @@ class PublishBatchesTest {
     }
 
     @Test
+    fun lazySourcesOpenOnceAcrossEnvelopeSplitsAndRetries() {
+        fun items(): List<Any> {
+            val source = listOf(1, 2).iterator()
+            val reader = "a\nb".reader().buffered()
+            return listOf(
+                sequence { yieldAll(source) },
+                Iterable { reader.lines().iterator() },
+                listOf(1, 2).iterator().asSequence() + 3,
+                sequenceOf(listOf(1, 2).iterator().asSequence()).flatten()
+            )
+        }
+        val values = CopyOnWriteArrayList<String>()
+        inspect = {
+            values.add(it.at("/attributes/0/value").toString())
+            if (it.at("/goals/0/name").asText() == "first") values.add(it.at("/goals/0/properties/items").toString())
+        }
+        respond = { if (it == 1) 401 else 200 }
+        context.setAttribute("items", items())
+        context.track("first", mapOf("items" to items()))
+        context.track("large", mapOf("text" to "z".repeat(9 * 1024 * 1024)))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(2, context.pendingCount)
+        context.publish().join()
+        assertEquals(listOf(listOf("first"), listOf("first"), listOf("large")), requests.toList())
+        assertEquals(List(5) { """[[1,2],["a","b"],[1,2,3],[1,2]]""" }, values.toList())
+    }
+
+    @Test
     fun independentFlushesSeeEditsThroughRepeatableSequencesAndIterables() {
         val names = mutableListOf("before")
         context.setAttribute("names", listOf(names.asSequence(), Iterable { names.iterator() }))
