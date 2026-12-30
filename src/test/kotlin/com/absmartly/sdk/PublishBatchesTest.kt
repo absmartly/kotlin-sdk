@@ -1248,6 +1248,160 @@ class PublishBatchesTest {
         assertEquals(listOf("""{"items":[1,2]}""", "[1,2]", """{"rows":[1,2]}"""), seen.toList())
     }
 
+    private class FlakyRows {
+        var available = false
+
+        @get:JsonValue
+        val rows: Iterator<Int> get() = object : Iterator<Int> {
+            private var index = 0
+            override fun hasNext() = index < 2
+            override fun next(): Int {
+                if (!available) throw java.io.IOException("Source unavailable")
+                return ++index
+            }
+        }
+    }
+
+    private class ExtraRows(private val source: FlakyRows) {
+        @get:JsonAnyGetter
+        val columns: Map<String, Any> get() = mapOf("rows" to source.rows)
+    }
+
+    private class NonEmptyRows(@get:JsonInclude(JsonInclude.Include.NON_EMPTY) val rows: FlakyRows)
+
+    @com.fasterxml.jackson.databind.annotation.JsonSerialize(converter = RowsConverter::class)
+    private class ConvertedRows(val source: FlakyRows)
+
+    private class RowsConverter : com.fasterxml.jackson.databind.util.StdConverter<ConvertedRows, FlakyRows>() {
+        override fun convert(value: ConvertedRows) = value.source
+    }
+
+    private fun assertReadRecovery(path: String, data: (FlakyRows) -> Any) {
+        val seen = CopyOnWriteArrayList<String>()
+        val source = FlakyRows()
+        inspect = { seen.add(it.at("/goals/0/properties/data$path").toString()) }
+        context.track("first", mapOf("data" to data(source)))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertTrue(requests.isEmpty())
+        source.available = true
+        context.track("later", null)
+        context.publish().join()
+        assertEquals(listOf(listOf("first", "later")), delivered.toList())
+        source.available = false
+        inspect = { seen.add(it.at("/attributes/0/value$path").toString()) }
+        context.setAttribute("values", data(source))
+        context.track("last", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        source.available = true
+        context.publish().join()
+        assertEquals(listOf("[1,2]", "[1,2]"), seen.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun jsonValueRetriesAnyGetterOnIoFailure() = assertReadRecovery("/rows", ::ExtraRows)
+
+    @Test
+    fun jsonValueRetriesAfterCheckingForEmptyRows() = assertReadRecovery("/rows", ::NonEmptyRows)
+
+    @Test
+    fun jsonValueRetriesConvertedRows() = assertReadRecovery("", ::ConvertedRows)
+
+    private class LiveRows(private val source: JsonValueSource) {
+        @get:JsonValue
+        val row = object {
+            val items: List<Int> get() {
+                check(source.available)
+                return listOf(1, 2)
+            }
+        }
+    }
+
+    @Test
+    fun jsonValueKeepsSuccessfulSiblingAcrossDifferentReadFailures() {
+        val reads = AtomicInteger()
+        val left = JsonValueSource().apply { available = true }
+        val right = JsonValueSource()
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/goals/0/properties/data/1").toString()) }
+        context.track("first", mapOf("data" to listOf(LiveRows(left), JsonValueItems(reads), LiveRows(right))))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        left.available = false
+        right.available = true
+        assertFailsWith<CompletionException> { context.publish().join() }
+        left.available = true
+        context.publish().join()
+        assertEquals(listOf("[1,2]"), seen.toList())
+        assertEquals(1, reads.get())
+    }
+
+    private class ExtraItems(private val source: JsonValueSource) {
+        private val iterator = listOf(1, 2).iterator()
+        val first: Boolean get() {
+            check(source.available)
+            return true
+        }
+
+        @get:JsonAnyGetter
+        val entries: Map<String, Any> get() = mapOf("items" to iterator.asSequence().toList())
+    }
+
+    @Test
+    fun jsonValueKeepsAnyGetterWhenAnEarlierPropertyFailsOnRetry() {
+        val left = JsonValueSource().apply { available = true }
+        val right = JsonValueSource()
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/goals/0/properties/data/0/items").toString()) }
+        context.track("first", mapOf("data" to listOf(ExtraItems(left), LiveRows(right))))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        left.available = false
+        right.available = true
+        assertFailsWith<CompletionException> { context.publish().join() }
+        left.available = true
+        context.publish().join()
+        assertEquals(listOf("[1,2]"), seen.toList())
+    }
+
+    private class FlattenedOrder(@get:JsonUnwrapped(prefix = "order_") val order: Order) {
+        val ref = order
+    }
+
+    @Test
+    fun jsonValueUnwrappedPropertyIdTracksEditedReference() {
+        val order = Order(1, AtomicInteger())
+        val seen = CopyOnWriteArrayList<Pair<Int, Int>>()
+        inspect = {
+            val data = it.at("/goals/0/properties/data")
+            seen.add(data.path("order_id").asInt() to data.path("ref").asInt())
+        }
+        respond = { if (it == 1) 401 else 200 }
+        context.track("first", mapOf("data" to FlattenedOrder(order)))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        order.id = 42
+        context.publish().join()
+        assertEquals(listOf(1 to 1, 42 to 42), seen.toList())
+    }
+
+    private open class OpenItems(private val reads: AtomicInteger) {
+        val next: Int get() = reads.incrementAndGet()
+    }
+
+    private class FlattenedItems(@get:JsonUnwrapped(prefix = "rows_") val items: OpenItems, val order: Order)
+
+    @Test
+    fun jsonValueUnwrappedDynamicFieldsReuseRecordingsAcrossRetries() {
+        val reads = AtomicInteger()
+        val seen = CopyOnWriteArrayList<Int>()
+        inspect = { seen.add(it.at("/goals/0/properties/data/rows_next").asInt()) }
+        respond = { if (it <= 3) 401 else 200 }
+        context.track("first", mapOf("data" to FlattenedItems(OpenItems(reads), Order(1, AtomicInteger()))))
+        repeat(3) { assertFailsWith<CompletionException> { context.publish().join() } }
+        context.publish().join()
+        assertEquals(List(4) { 1 }, seen.toList())
+        assertEquals(1, reads.get())
+    }
+
     private class JsonValueFlat(val items: List<Int>)
 
     private class JsonValueUnwrapped(private val reads: AtomicInteger) {
