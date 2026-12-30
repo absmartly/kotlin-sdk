@@ -1,11 +1,14 @@
 package com.absmartly.sdk
 
+import com.fasterxml.jackson.annotation.JsonTypeInfo
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.sun.net.httpserver.HttpServer
 import java.io.ByteArrayOutputStream
 import java.io.PrintStream
+import java.math.BigDecimal
 import java.net.InetSocketAddress
+import java.time.Instant
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.CopyOnWriteArrayList
@@ -139,6 +142,77 @@ class PublishBatchesTest {
         assertEquals("original", label["name"])
     }
 
+    @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.WRAPPER_OBJECT)
+    private class Payment(val amount: Int)
+
+    @Test
+    fun replayPreservesPolymorphicWireValues() {
+        val payment = Payment(5)
+        val properties = mapOf("card" to payment)
+        val original = PublishEvent(
+            attributes = listOf(Attribute("card", payment)),
+            goals = listOf(GoalAchievement("purchase", properties = properties))
+        )
+        val expected = mapper.readTree(DefaultContextEventSerializer().serialize(original))
+        val received = CopyOnWriteArrayList<JsonNode>()
+        inspect = { received.add(it) }
+        context.setAttribute("card", payment)
+        context.track("purchase", properties)
+        context.publish().join()
+        for (path in listOf("/attributes/0/value", "/goals/0/properties/card")) {
+            assertEquals(expected.at(path), received.single().at(path))
+        }
+    }
+
+    @Test
+    fun notificationPreservesValueTypesAndCopiesNestedArrays() {
+        val amount = BigDecimal("12345678901234567.89")
+        val numbers = longArrayOf(1, 2)
+        val observed = CopyOnWriteArrayList<Any?>()
+        onPublish = { event ->
+            observed.add(event.goals!!.single().properties!!["amount"])
+            val attributes = event.attributes!!.single().value as List<*>
+            val nested = attributes.single() as Array<*>
+            (nested.single() as LongArray)[0] = 3
+            observed.add(nested.single())
+        }
+        context.setAttribute("values", listOf(arrayOf(numbers)))
+        context.track("purchase", mapOf("amount" to amount))
+        context.publish().join()
+        assertEquals(amount, observed.first())
+        assertEquals(3L, (observed.last() as LongArray)[0])
+        assertEquals(1L, numbers[0])
+    }
+
+    @Test
+    fun customSerializationAllowsNonJacksonValuesInNotifications() {
+        val observed = CopyOnWriteArrayList<Any?>()
+        val logger = object : ContextEventLogger {
+            override fun handleEvent(context: Context, type: ContextEventLogger.EventType, data: Any?) {
+                if (type == ContextEventLogger.EventType.Publish && data is PublishEvent) {
+                    observed.add(data.goals!!.single().properties!!["timestamp"])
+                }
+            }
+        }
+        val serializer = object : ContextEventSerializer {
+            override fun serialize(event: PublishEvent): ByteArray {
+                val goal = event.goals!!.single()
+                val timestamp = goal.properties!!["timestamp"] as Instant
+                return mapper.writeValueAsBytes(mapOf("goals" to listOf(GoalAchievement(goal.name, goal.achievedAt,
+                    mapOf("timestamp" to timestamp.toEpochMilli())))))
+            }
+        }
+        val config = ClientConfig.create().setEndpoint("http://127.0.0.1:${server.address.port}")
+            .setAPIKey("test").setApplication("app").setEnvironment("test").setContextEventSerializer(serializer)
+        ABsmartly.create(ABSmartlyConfig.create().setClient(Client.create(config)).setContextEventLogger(logger)).use { sdk ->
+            val ctx = sdk.createContextWith(ContextConfig.create().setUnit("user", "1").setPublishDelay(-1), ContextData())
+            ctx.track("g", mapOf("timestamp" to Instant.EPOCH))
+            ctx.publish().join()
+            assertEquals(listOf(listOf("g")), requests.toList())
+            assertEquals(Instant.EPOCH, observed.single())
+        }
+    }
+
     @Test
     fun impossibleSharedEnvelopeStopsBeforeScanningGoals() {
         val reads = AtomicInteger()
@@ -154,7 +228,10 @@ class PublishBatchesTest {
             val value: Int get() = goalReads.incrementAndGet()
         }
         repeat(16) { context.track("g$it", mapOf("obj" to property)) }
-        assertFailsWith<CompletionException> { context.publish().join() }
+        val diagnostic = captureErrors {
+            assertFailsWith<CompletionException> { context.publish().join() }
+        }
+        assertEquals("ABSmartly: Failed to serialize publish event", diagnostic.trim())
         assertTrue(reads.get() in 1..2, "metadata serialized ${reads.get()} times")
         assertEquals(0, goalReads.get())
         assertTrue(requests.isEmpty())

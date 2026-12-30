@@ -2,6 +2,7 @@ package com.absmartly.sdk
 
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import java.io.Closeable
+import java.util.IdentityHashMap
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ScheduledExecutorService
@@ -1001,8 +1002,38 @@ class Context private constructor(
     }
 
     private fun notification(batch: PublishEvent): PublishEvent {
-        fun copy(value: Any?): Any? = if (batchSerializer != null) batchSerializer.notificationValue(value)
-            else objectMapper.convertValue(value, Any::class.java)
+        val copies = IdentityHashMap<Any, Any>()
+        fun copy(input: Any?): Any? {
+            val value = batchSerializer?.notificationValue(input) ?: input ?: return null
+            copies[value]?.let { return it }
+            return when (value) {
+                is Map<*, *> -> linkedMapOf<Any?, Any?>().also { result ->
+                    copies[value] = result
+                    value.forEach { (key, item) -> result[key] = copy(item) }
+                }
+                is Collection<*> -> {
+                    val result = if (value is Set<*>) linkedSetOf<Any?>() else arrayListOf<Any?>()
+                    copies[value] = result
+                    value.mapTo(result) { copy(it) }
+                }
+                is Array<*> -> value.clone().also { result ->
+                    copies[value] = result
+                    for (i in value.indices) {
+                        val item = copy(value[i])
+                        if (value.javaClass.componentType.isInstance(item)) java.lang.reflect.Array.set(result, i, item)
+                    }
+                }
+                is ByteArray -> value.clone()
+                is ShortArray -> value.clone()
+                is IntArray -> value.clone()
+                is LongArray -> value.clone()
+                is FloatArray -> value.clone()
+                is DoubleArray -> value.clone()
+                is CharArray -> value.clone()
+                is BooleanArray -> value.clone()
+                else -> value
+            }
+        }
         batch.units = batch.units?.map { Unit(it.type, it.uid) }
         batch.attributes = batch.attributes?.map { Attribute(it.name, copy(it.value), it.setAt) }
         batch.goals = batch.goals?.map { goal ->
