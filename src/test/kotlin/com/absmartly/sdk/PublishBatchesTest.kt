@@ -243,6 +243,12 @@ class PublishBatchesTest {
         val reads = AtomicInteger()
         val seen = CopyOnWriteArrayList<String>()
         val details = mutableMapOf<String, Any>("bean" to ChangingValue(reads), "label" to "original")
+        val confirmed = CopyOnWriteArrayList<String>()
+        onPublish = { event ->
+            event.goals!!.filter { it.name == "second" }.forEach {
+                confirmed.add(mapper.writeValueAsString(it.properties!!["details"]))
+            }
+        }
         inspect = { json ->
             json["goals"].filter { it["name"].asText() == "second" }.forEach {
                 seen.add(it.at("/properties/details").toString())
@@ -263,6 +269,7 @@ class PublishBatchesTest {
         context.publish().join()
         assertEquals(listOf(listOf("first", "second"), listOf("first"), listOf("second"), listOf("second")), requests.toList())
         assertEquals(List(3) { """{"bean":{"next":1},"label":"original"}""" }, seen.toList())
+        assertEquals(listOf(seen.last()), confirmed.toList())
         assertEquals(1, reads.get())
     }
 
@@ -916,6 +923,163 @@ class PublishBatchesTest {
                 reads.incrementAndGet()
                 return iterator.asSequence().map { it }
             }
+    }
+
+    @Test
+    fun firstAttributeMeasurementSurvivesEnvelopeCheck() {
+        val reads = AtomicInteger()
+        val seen = CopyOnWriteArrayList<String>()
+        val confirmed = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value/items").toString()) }
+        onPublish = { event ->
+            val data = event.attributes!!.single().value as Map<*, *>
+            confirmed.add(mapper.writeValueAsString(data["items"]))
+        }
+        context.setAttribute("data", MappedItems(reads))
+        context.track("first", null)
+        context.publish().join()
+        assertEquals(listOf("[1,2]"), seen.toList())
+        assertEquals(seen.toList(), confirmed.toList())
+        assertEquals(1, reads.get())
+        assertEquals(requests.toList(), delivered.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    private class MappedReferences(item: Identified) {
+        private val input = listOf(item, item).iterator()
+        val items: Sequence<Identified> get() = input.asSequence().map { it }
+    }
+
+    @Test
+    fun firstLazyReadPreservesReferencesWithinEachRequest() {
+        val item = Identified("x")
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value/items").toString()) }
+        respond = { if (it == 1) 413 else 200 }
+        context.setAttribute("data", MappedReferences(item))
+        context.track("first", mapOf("item" to item))
+        context.track("second", null)
+        context.publish().join()
+        assertEquals(listOf("[1,1]", "[1,1]", """[{"id":1,"name":"x"},1]"""), seen.toList())
+        assertEquals(listOf(listOf("first"), listOf("second")), delivered.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun notificationPreservesExactNumbersAfterTypeChangingEdits() {
+        val decimal = BigDecimal("123456789012345678901234567890.120000")
+        val integer = "9".repeat(90).toBigInteger()
+        val nested = mutableMapOf<String, Any>("amount" to decimal, "id" to integer)
+        val confirmed = CopyOnWriteArrayList<Any?>()
+        onPublish = { event ->
+            val data = event.goals!!.single().properties!!["nested"] as Map<*, *>
+            confirmed.add(data["amount"])
+            confirmed.add(data["id"])
+        }
+        respond = { if (it == 1) 401 else 200 }
+        context.track("first", mapOf("nested" to nested))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        nested["amount"] = 1.0
+        nested["id"] = 1L
+        context.publish().join()
+        assertEquals(listOf<Any?>(decimal, integer), confirmed.toList())
+        assertEquals(listOf(listOf("first")), delivered.toList())
+    }
+
+    @Test
+    fun failedAttributeOpenDoesNotPublishHistoricalData() {
+        val seen = CopyOnWriteArrayList<String>()
+        var available = true
+        var item = 1
+        context.setAttribute("data", Iterable {
+            check(available) { "source unavailable" }
+            listOf(item, 2).iterator()
+        })
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.track("first", null)
+        context.publish().join()
+        available = false
+        context.track("second", null)
+        val failure = assertFailsWith<CompletionException> { context.publish().join() }
+        assertTrue(failure.cause is IllegalStateException)
+        assertEquals(1, context.pendingCount)
+        assertEquals(listOf(listOf("first")), requests.toList())
+        assertEquals(requests.toList(), delivered.toList())
+        item = 3
+        available = true
+        context.publish().join()
+        assertEquals(listOf("[1,2]", "[3,2]"), seen.toList())
+        assertEquals(listOf(listOf("first"), listOf("second")), delivered.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    private class RecoveringGetter {
+        private var attempts = 0
+
+        val items: Sequence<Int>
+            get() {
+                val attempt = ++attempts
+                return Sequence {
+                    check(attempt != 2) { "This sequence can be consumed only once." }
+                    listOf(attempt).iterator()
+                }
+            }
+    }
+
+    @Test
+    fun applicationFailureWithConsumptionMessageRemainsVisible() {
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value/items").toString()) }
+        context.setAttribute("values", RecoveringGetter())
+        context.track("first", null)
+        context.publish().join()
+        context.track("second", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        assertEquals(listOf(listOf("first")), delivered.toList())
+        context.publish().join()
+        assertEquals(listOf("[1]", "[3]"), seen.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun newTrackingRefreshesAttributesAfterCompleteRejection() {
+        val names = mutableListOf("old")
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        respond = { if (it == 1) 401 else 200 }
+        context.setAttribute("names", names.asSequence())
+        context.track("first", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        names[0] = "new"
+        context.track("second", null)
+        context.publish().join()
+        assertEquals(listOf("""["old"]""", """["new"]"""), seen.toList())
+        assertEquals(listOf(listOf("first", "second")), delivered.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun notificationReportsAcceptedNestedGoalAfterCallerEdit() {
+        val nested = mutableMapOf("name" to "before")
+        val seen = CopyOnWriteArrayList<String>()
+        val confirmed = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/goals/0/properties/nested/name").asText()) }
+        respond = { if (it == 1) 401 else 200 }
+        onPublish = { event ->
+            val value = event.goals!!.single().properties!!["nested"] as MutableMap<*, *>
+            confirmed.add(value["name"] as String)
+            value.clear()
+        }
+        context.track("first", mapOf("nested" to nested))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertTrue(confirmed.isEmpty())
+        nested["name"] = "after"
+        context.publish().join()
+        assertEquals(listOf("before", "before"), seen.toList())
+        assertEquals(listOf("before"), confirmed.toList())
+        assertEquals("after", nested["name"])
+        assertEquals(0, context.pendingCount)
     }
 
     @Test

@@ -49,7 +49,8 @@ internal class PublishBatches(
     private val deferred: DeferredEvents,
     private val publisher: DefaultContextPublisher,
     private val executor: Executor,
-    private val delivered: (PublishEvent) -> kotlin.Unit
+    private val notify: Boolean,
+    private val delivered: (PublishEvent, PublishEvent) -> kotlin.Unit
 ) {
     private var exposures = snapshot.exposures.orEmpty()
     private var goals = snapshot.goals.orEmpty()
@@ -134,12 +135,12 @@ internal class PublishBatches(
             goals = if (goalCount > 0) goals.subList(goalOffset, goalOffset + goalCount).toList() else null
         )
         try {
-            val request = publisher.publishBatch(batch, width == 1, checkEnvelope, executor)
-            request.handleAsync({ _, error ->
+            val request = publisher.publishBatch(batch, width == 1, checkEnvelope, executor, notify)
+            request.handleAsync({ notification, error ->
                 if (error == null) {
                     exposureOffset += exposureCount
                     goalOffset += goalCount
-                    delivered(batch)
+                    delivered(batch, notification)
                     if (consecutiveRejections > 0) remoteLimit = maxCount
                     consecutiveRejections = 0
                     next(width * 2)

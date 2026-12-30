@@ -148,6 +148,7 @@ class Context private constructor(
     private var exposures_ = mutableListOf<Exposure>()
     private var achievements_ = mutableListOf<GoalAchievement>()
     private var deferred_ = DeferredEvents()
+    private var hasNewEvents = false
     private val hashedUnits_ = ConcurrentHashMap<String, ByteArray>()
     private val assigners_ = ConcurrentHashMap<String, VariantAssigner>()
 
@@ -500,6 +501,7 @@ class Context private constructor(
             checkNotClosed()
             synchronized(eventLock_) {
                 achievements_.add(queued)
+                hasNewEvents = true
                 pendingCount_.incrementAndGet()
             }
         } finally {
@@ -884,6 +886,7 @@ class Context private constructor(
             ).apply { ruleOverride = assignment.ruleOverride }
             synchronized(eventLock_) {
                 exposures_.add(exposure)
+                hasNewEvents = true
                 pendingCount_.incrementAndGet()
             }
             publishedExposure = exposure
@@ -925,11 +928,14 @@ class Context private constructor(
         val exposureList: List<Exposure>
         val goalList: List<GoalAchievement>
         val deferred: DeferredEvents
+        val refreshAttributes: Boolean
         synchronized(eventLock_) {
             if (pendingCount_.get() == 0) return CompletableFuture.completedFuture(null)
             exposureList = exposures_
             goalList = achievements_
             deferred = deferred_
+            refreshAttributes = hasNewEvents
+            hasNewEvents = false
             deferred_ = DeferredEvents()
             exposures_ = mutableListOf()
             achievements_ = mutableListOf()
@@ -938,7 +944,7 @@ class Context private constructor(
 
         val attrList = synchronized(attributes_) {
             if (wireAttributes.isEmpty()) null else {
-                if (batchSerializer != null && activeAttributes != null) {
+                if (batchSerializer != null && (activeAttributes != null || refreshAttributes)) {
                     wireAttributes.replaceAll(batchSerializer::nextFlush)
                 }
                 wireAttributes.toList().also { activeAttributes = it }
@@ -989,10 +995,12 @@ class Context private constructor(
         if (eventHandler is DefaultContextPublisher) {
             val notifications = if (eventLogger != null) mutableListOf<PublishEvent>() else null
             var accepted = false
-            val batches = PublishBatches(event, deferred, eventHandler, checkNotNull(publishExecutor)) {
+            val batches = PublishBatches(
+                event, deferred, eventHandler, checkNotNull(publishExecutor), notifications != null
+            ) { batch, notification ->
                 accepted = true
-                batchSerializer?.releaseGoals(it)
-                notifications?.add(it)
+                notifications?.add(notification)
+                batchSerializer?.releaseGoals(batch)
             }
             return batches.publish().whenComplete { _, error ->
                 if (error != null) {
@@ -1025,10 +1033,10 @@ class Context private constructor(
         }
     }
 
-    private fun notification(batch: PublishEvent): PublishEvent {
+    private fun customNotification(batch: PublishEvent): PublishEvent {
         val copies = IdentityHashMap<Any, Any>()
         fun copy(input: Any?): Any? {
-            val value = batchSerializer?.notificationValue(input) ?: input ?: return null
+            val value = input ?: return null
             copies[value]?.let { return it }
             return when (value) {
                 is Map<*, *> -> linkedMapOf<Any?, Any?>().also { result ->
@@ -1127,8 +1135,9 @@ class Context private constructor(
     private fun logEvent(type: ContextEventLogger.EventType, data: Any?) {
         try {
             val logger = eventLogger ?: return
-            val payload = if (type == ContextEventLogger.EventType.Publish && data is PublishEvent && eventHandler is DefaultContextPublisher) {
-                notification(data)
+            val payload = if (type == ContextEventLogger.EventType.Publish && data is PublishEvent &&
+                eventHandler is DefaultContextPublisher && batchSerializer == null) {
+                customNotification(data)
             } else data
             logger.handleEvent(this, type, payload)
         } catch (_: Exception) {

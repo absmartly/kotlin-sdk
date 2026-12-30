@@ -105,9 +105,15 @@ class Client private constructor(config: ClientConfig, private val httpClient: H
         }
     }
 
-    fun publish(event: PublishEvent): CompletableFuture<Void> = publishBatch(event, null)
+    fun publish(event: PublishEvent): CompletableFuture<Void> = publishBatch(event, null).thenAccept { }
 
-    internal fun publishBatch(event: PublishEvent, limit: Int?, checkEnvelope: Boolean = false, executor: Executor = this.executor): CompletableFuture<Void> {
+    internal fun publishBatch(
+        event: PublishEvent,
+        limit: Int?,
+        checkEnvelope: Boolean = false,
+        executor: Executor = this.executor,
+        notify: Boolean = false
+    ): CompletableFuture<PublishEvent> {
         return CompletableFuture.supplyAsync({
             val content = if (limit != null && serializer is DefaultContextEventSerializer) {
                 if (checkEnvelope) serializer.checkEnvelope(event)
@@ -116,15 +122,19 @@ class Client private constructor(config: ClientConfig, private val httpClient: H
                 serializer.serialize(event) ?: throw IllegalStateException("Failed to serialize publish event")
             }
             if (limit != null && content.size > limit) throw PublishSizeLimit()
-            content
-        }, executor).thenCompose { content ->
-            httpClient.put(url, null, headers, content)
-        }.thenAccept { response ->
-            val code = response.statusCode
-            if (code / 100 != 2) {
-                val message = "HTTP $code: ${response.statusMessage} - ${String(response.content)}"
-                if (limit != null && code == 413) throw PublishRejected(message)
-                throw Exception(message)
+            val notification = if (notify && serializer is DefaultContextEventSerializer) {
+                serializer.notification(event, content)
+            } else event
+            content to notification
+        }, executor).thenCompose { (content, notification) ->
+            httpClient.put(url, null, headers, content).thenApply { response ->
+                val code = response.statusCode
+                if (code / 100 != 2) {
+                    val message = "HTTP $code: ${response.statusMessage} - ${String(response.content)}"
+                    if (limit != null && code == 413) throw PublishRejected(message)
+                    throw Exception(message)
+                }
+                notification
             }
         }
     }
