@@ -161,6 +161,7 @@ class Context private constructor(
     @Volatile private var readyError_: Throwable? = null
     private val closed_ = AtomicBoolean(false)
     private val closing_ = AtomicBoolean(false)
+    private val publishExecutor = (eventHandler as? DefaultContextPublisher)?.let { PublishExecutor(it.client.executor, closing_) }
 
     private val lifecycleLock_ = ReentrantReadWriteLock()
     @Volatile private var publishTask_: ScheduledFuture<*>? = null
@@ -530,6 +531,7 @@ class Context private constructor(
             } catch (e: Throwable) {
                 failure = e
             }
+            publishExecutor?.drain()
             for (f in earlier) {
                 try {
                     f.join()
@@ -969,23 +971,22 @@ class Context private constructor(
             attributes = publishedAttributes
         )
 
-        fun restore(exposures: List<Exposure>, goals: List<GoalAchievement>, error: Throwable, retry: DeferredEvents = DeferredEvents()) {
+        fun restore(pending: DeferredEvents, error: Throwable, retry: DeferredEvents = DeferredEvents()) {
             synchronized(eventLock_) {
-                exposures_.addAll(0, exposures)
-                achievements_.addAll(0, goals)
+                exposures_.addAll(0, pending.exposures)
+                achievements_.addAll(0, pending.goals)
                 deferred_ = DeferredEvents(retry.exposures + deferred_.exposures, retry.goals + deferred_.goals)
-                pendingCount_.addAndGet(exposures.size + goals.size + retry.size)
+                pendingCount_.addAndGet(pending.size + retry.size)
             }
             logEvent(ContextEventLogger.EventType.Error, error)
         }
 
         if (eventHandler is DefaultContextPublisher) {
-            val batches = PublishBatches(event, deferred, eventHandler) { logEvent(ContextEventLogger.EventType.Publish, it) }
+            val notifications = if (eventLogger != null) mutableListOf<PublishEvent>() else null
+            val batches = PublishBatches(event, deferred, eventHandler, checkNotNull(publishExecutor)) { notifications?.add(it) }
             return batches.publish().whenComplete { _, error ->
-                if (error != null) {
-                    val pending = batches.pending()
-                    restore(pending.exposures, pending.goals, error, batches.retry())
-                }
+                notifications?.forEach { logEvent(ContextEventLogger.EventType.Publish, it) }
+                if (error != null) restore(batches.pending(), error, batches.retry())
             }
         }
 
@@ -996,7 +997,7 @@ class Context private constructor(
             CompletableFuture<Void>().also { it.completeExceptionally(error) }
         }
         return future.whenComplete { _, error ->
-            if (error != null) restore(exposureList, goalList, error)
+            if (error != null) restore(DeferredEvents(exposureList, goalList), error)
             else logEvent(ContextEventLogger.EventType.Publish, event)
         }
     }
@@ -1023,6 +1024,9 @@ class Context private constructor(
                         if (value.javaClass.componentType.isInstance(item)) java.lang.reflect.Array.set(result, i, item)
                     }
                 }
+                is java.util.Date -> value.clone()
+                is java.util.Calendar -> value.clone()
+                is com.fasterxml.jackson.databind.JsonNode -> value.deepCopy<com.fasterxml.jackson.databind.JsonNode>()
                 is ByteArray -> value.clone()
                 is ShortArray -> value.clone()
                 is IntArray -> value.clone()

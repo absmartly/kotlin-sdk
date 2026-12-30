@@ -2,9 +2,11 @@ package com.absmartly.sdk
 
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 internal const val MAX_PUBLISH_BYTES = 10 * 1024 * 1024
@@ -19,10 +21,34 @@ internal class DeferredEvents(
     val size = exposures.size + goals.size
 }
 
+internal class PublishExecutor(private val executor: Executor, private val closing: AtomicBoolean) : Executor {
+    private val waiting = ConcurrentHashMap.newKeySet<Runnable>()
+
+    override fun execute(command: Runnable) {
+        waiting.add(command)
+        if (closing.get()) {
+            runPending(command)
+            return
+        }
+        try {
+            executor.execute { runPending(command) }
+        } catch (error: Exception) {
+            if (waiting.remove(command)) throw error
+        }
+    }
+
+    private fun runPending(command: Runnable) {
+        if (waiting.remove(command)) command.run()
+    }
+
+    fun drain() = waiting.forEach { runPending(it) }
+}
+
 internal class PublishBatches(
     private val snapshot: PublishEvent,
     private val deferred: DeferredEvents,
     private val publisher: DefaultContextPublisher,
+    private val executor: Executor,
     private val delivered: (PublishEvent) -> kotlin.Unit
 ) {
     private var exposures = snapshot.exposures.orEmpty()
@@ -41,7 +67,6 @@ internal class PublishBatches(
     private val rejectedGoals = mutableListOf<GoalAchievement>()
     private val result = CompletableFuture<Void>()
 
-    private var checkEnvelope = true
     private val callbacks = ConcurrentLinkedQueue<Runnable>()
     private val scheduled = AtomicInteger()
     private val continuation = Executor { command ->
@@ -53,7 +78,7 @@ internal class PublishBatches(
                 } while (scheduled.decrementAndGet() != 0)
             }
             try {
-                publisher.client.executor.execute(drain)
+                executor.execute(drain)
             } catch (_: RejectedExecutionException) {
                 drain.run()
             }
@@ -69,11 +94,11 @@ internal class PublishBatches(
     }
 
     fun publish(): CompletableFuture<Void> {
-        next(maxCount)
+        next(maxCount, checkEnvelope = true)
         return result
     }
 
-    private fun next(requested: Int) {
+    private fun next(requested: Int, checkEnvelope: Boolean = false) {
         val switch = remaining == 0 || consecutiveRejections >= 2 || attemptsLeft == 2
         if (postponed == null && deferred.size != 0 && switch) {
             postponed = remainingEvents()
@@ -109,8 +134,7 @@ internal class PublishBatches(
             goals = if (goalCount > 0) goals.subList(goalOffset, goalOffset + goalCount).toList() else null
         )
         try {
-            val request = publisher.publishBatch(batch, width == 1, checkEnvelope)
-            checkEnvelope = false
+            val request = publisher.publishBatch(batch, width == 1, checkEnvelope, executor)
             request.handleAsync({ _, error ->
                 if (error == null) {
                     exposureOffset += exposureCount

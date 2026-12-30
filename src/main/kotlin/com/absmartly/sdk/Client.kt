@@ -107,7 +107,7 @@ class Client private constructor(config: ClientConfig, private val httpClient: H
 
     fun publish(event: PublishEvent): CompletableFuture<Void> = publishBatch(event, null)
 
-    internal fun publishBatch(event: PublishEvent, limit: Int?, checkEnvelope: Boolean = false): CompletableFuture<Void> {
+    internal fun publishBatch(event: PublishEvent, limit: Int?, checkEnvelope: Boolean = false, executor: Executor = this.executor): CompletableFuture<Void> {
         return CompletableFuture.supplyAsync({
             val content = if (limit != null && serializer is DefaultContextEventSerializer) {
                 if (checkEnvelope) serializer.checkEnvelope(event)

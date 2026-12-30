@@ -431,6 +431,10 @@ The default publisher sends the events from each flush in sequential requests. E
 
 HTTP 413 splits a request. If one event is too large, it stays pending while the publisher tries later events. The next flush tries unsent and new events before previously rejected single events. This can change delivery order. Two consecutive single-event HTTP 413 responses stop work on the current group. The publisher reserves up to two attempts for older rejections and makes at most 32 further batch attempts in total after the first HTTP 413. The future fails if any event remains undelivered. A later publish retries only unconfirmed events, so an ambiguous network failure can still cause duplicates. Custom publishers continue to receive one snapshot per flush.
 
+If you configure a custom serializer with the default publisher, it must be able to serialize the same values repeatedly. Splitting a request or retrying a failed publish can invoke it again. Use replayable values such as lists for one-shot data.
+
+After the flush finishes sending requests, the logger receives one `Publish` notification for each accepted batch, in delivery order. If the flush fails, the `Error` notification follows those confirmations.
+
 ### Closing
 
 The `close()` method will ensure all events have been published to the A/B Smartly collector, like `publish()`, and will also "seal" the context, throwing an `IllegalStateException` if any method that could generate an event is called.
