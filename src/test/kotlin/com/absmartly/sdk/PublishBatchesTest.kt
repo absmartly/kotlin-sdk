@@ -3,6 +3,7 @@ package com.absmartly.sdk
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.AfterTest
@@ -62,6 +63,52 @@ class PublishBatchesTest {
         assertEquals(listOf(listOf("g1", "g2"), listOf("g3", "g4")), requests.drop(2))
         assertTrue(sizes.all { it <= 9 * 1024 * 1024 })
         assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun usesActualCustomSerializerBytesForBatching() {
+        val serializer = object : ContextEventSerializer {
+            override fun serialize(event: PublishEvent): ByteArray {
+                val json = mapper.writeValueAsBytes(event)
+                return if (event.goals.orEmpty().size == 1) json else json + ByteArray(9 * 1024 * 1024) { 32 }
+            }
+        }
+        val config = ClientConfig.create().setEndpoint("http://127.0.0.1:${server.address.port}")
+            .setAPIKey("test").setApplication("app").setEnvironment("test").setContextEventSerializer(serializer)
+        ABsmartly.create(ABSmartlyConfig.create().setClient(Client.create(config))).use { custom ->
+            val ctx = custom.createContextWith(ContextConfig.create().setUnit("user", "1").setPublishDelay(-1), ContextData())
+            ctx.track("a", null)
+            ctx.track("b", null)
+            ctx.publish().join()
+            assertEquals(listOf(listOf("a"), listOf("b")), requests.toList())
+        }
+    }
+
+    @Test
+    fun cancellationPreservesFailedCustomPublisherSnapshot() {
+        val sent = CompletableFuture<Void>()
+        val counts = mutableListOf<Int>()
+        val publisher = object : ContextPublisher {
+            override fun publish(context: Context, event: PublishEvent): CompletableFuture<Void> {
+                counts.add(event.goals.orEmpty().size)
+                return if (counts.size == 1) sent else CompletableFuture.completedFuture(null)
+            }
+        }
+        val ctx = Context.create(
+            config = ContextConfig.create().setUnit("user", "1").setPublishDelay(-1),
+            dataFuture = CompletableFuture.completedFuture(ContextData()),
+            dataProvider = null,
+            eventHandler = publisher,
+            eventLogger = null,
+            scheduler = null
+        )
+        repeat(9001) { ctx.track("goal", null) }
+        assertTrue(ctx.publish().cancel(false))
+        ctx.track("fresh", null)
+        sent.completeExceptionally(IllegalStateException("offline"))
+        assertEquals(9002, ctx.pendingCount)
+        ctx.close()
+        assertEquals(listOf(9001, 9002), counts)
     }
 
     @Test

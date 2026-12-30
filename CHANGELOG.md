@@ -6,6 +6,7 @@ No version bump: the SDK has never been released (no tags, nothing published), s
 
 ### Fixed
 
+- The default publisher splits large queues into sequential requests. Each accepted batch emits a `Publish` event. Retries keep only unconfirmed events and let new events pass previously rejected ones.
 - Refresh on a context whose initial load failed is a successful no-op and the context stays failed (refresh used to clear the failed state).
 - The `Ready` event is logged before readiness is signalled, so a caller woken by `waitUntilReady` already sees it.
 - A failed refresh logs an `Error` event.
