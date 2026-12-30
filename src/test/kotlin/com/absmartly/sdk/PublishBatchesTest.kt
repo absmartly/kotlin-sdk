@@ -326,6 +326,22 @@ class PublishBatchesTest {
     }
 
     @Test
+    fun retriesOlderGoalsEvenWhenNewRejectionsLeaveAnUnsentTail() {
+        respond = { 413 }
+        context.track("recovering", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        respond = { if (requests.last().any { it.startsWith("bad") }) 413 else 200 }
+        listOf("bad1", "bad2", "tail").forEach { context.track(it, null) }
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(listOf("recovering"), delivered.flatten())
+        assertEquals(3, context.pendingCount)
+        respond = { 200 }
+        context.publish().join()
+        assertEquals(listOf("recovering", "tail", "bad1", "bad2"), delivered.flatten())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
     fun retriesRecoveredGoalsBehindRejectedExposures() {
         respond = { 413 }
         context.track("recovering", null)
