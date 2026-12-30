@@ -10,6 +10,7 @@ import com.fasterxml.jackson.databind.JsonSerializer
 import com.fasterxml.jackson.databind.SerializationConfig
 import com.fasterxml.jackson.databind.SerializerProvider
 import com.fasterxml.jackson.databind.cfg.CacheProvider
+import com.fasterxml.jackson.databind.introspect.ObjectIdInfo
 import com.fasterxml.jackson.databind.jsontype.TypeSerializer
 import com.fasterxml.jackson.databind.module.SimpleModule
 import com.fasterxml.jackson.databind.ser.BeanPropertyWriter
@@ -19,6 +20,7 @@ import com.fasterxml.jackson.databind.ser.ContextualSerializer
 import com.fasterxml.jackson.databind.ser.DefaultSerializerProvider
 import com.fasterxml.jackson.databind.ser.SerializerFactory
 import com.fasterxml.jackson.databind.ser.impl.IteratorSerializer
+import com.fasterxml.jackson.databind.ser.impl.PropertyBasedObjectIdGenerator
 import com.fasterxml.jackson.databind.ser.std.AsArraySerializerBase
 import com.fasterxml.jackson.databind.ser.std.IterableSerializer
 import com.fasterxml.jackson.databind.ser.std.StdDelegatingSerializer
@@ -63,8 +65,15 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         override fun createInstance(config: SerializationConfig, factory: SerializerFactory) = PublishProvider(this, config, factory)
         override fun withCaches(caches: CacheProvider) = PublishProvider(this, caches)
 
+        private val propertyIds = mutableSetOf<PropertyBasedObjectIdGenerator>()
+
+        fun writesObjectId(field: BeanPropertyWriter) = propertyIds.any { generator ->
+            generator.canUseFor(PropertyBasedObjectIdGenerator(ObjectIdInfo.empty(), field).forScope(generator.scope))
+        }
+
         override fun findObjectId(value: Any, generator: ObjectIdGenerator<*>) =
             super.findObjectId(value, generator).also {
+                if (generator is PropertyBasedObjectIdGenerator) propertyIds.add(generator)
                 (getAttribute(ReplayValue::class.java) as? ReplayValue)?.let { it.objectIds++ }
             }
     }
@@ -73,7 +82,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         override fun serializeAsField(bean: Any, gen: JsonGenerator, provider: SerializerProvider) {
             val wrapper = provider.getAttribute(ReplayValue::class.java) as? ReplayValue
             val output = gen.outputTarget as? LimitedOutput
-            if (wrapper == null || !wrapper.goal || output == null) {
+            if (wrapper == null || !wrapper.goal || output == null || provider is PublishProvider && provider.writesObjectId(this)) {
                 return super.serializeAsField(bean, gen, provider)
             }
             wrapper.fields?.get(ReplayKey(bean))?.get(this)?.let { json ->
@@ -111,7 +120,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 write()
                 gen.flush()
                 if (wrapper.objectIds == 0) {
-                    wrapper.retain(String(buf, start, count - start, Charsets.UTF_8))
+                    wrapper.encoded = String(buf, start, count - start, Charsets.UTF_8)
                 } else {
                     val saved = wrapper.fields ?: mutableMapOf()
                     for (field in fields) {
@@ -157,10 +166,9 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         private val records: Records = Records(),
         val goal: Boolean = false
     ) {
-        private var encoded: String? = null
+        var encoded: String? = null
         var objectIds = 0
         var fields: MutableMap<ReplayKey, MutableMap<ReplayField, String>>? = null
-        private var lazySource = false
         private val sources = mutableMapOf<ReplayKey, Iterator<*>>()
         var oversized = false
 
@@ -186,15 +194,9 @@ class DefaultContextEventSerializer : ContextEventSerializer {
 
         fun cursor(source: Iterator<*>): Iterator<*> = records.history(source).cursor(source)
 
-        fun retain(json: String) {
-            lazySource = records.histories.isNotEmpty()
-            release()
-            encoded = json
-        }
-
         fun reject() {
             oversized = true
-            if (!lazySource) encoded = null
+            encoded = null
             fields = null
         }
 

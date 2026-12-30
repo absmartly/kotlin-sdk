@@ -874,6 +874,41 @@ class PublishBatchesTest {
         assertEquals(0, context.pendingCount)
     }
 
+    @JsonIdentityInfo(generator = ObjectIdGenerators.PropertyGenerator::class, property = "id")
+    private class Order(var id: Int?, private val reads: AtomicInteger) {
+        val next: Int get() = reads.incrementAndGet()
+    }
+
+    @Test
+    fun retryKeepsPropertyBasedReferencesConsistentWhenIdsChange() {
+        val reads = AtomicInteger()
+        val order = Order(1, reads)
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/goals/0/properties/orders").toString()) }
+        respond = { if (it == 1) 500 else 200 }
+        context.track("first", mapOf("orders" to listOf(order, order)))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        order.id = 42
+        context.publish().join()
+        assertEquals(listOf("""[{"id":1,"next":1},1]""", """[{"id":42,"next":1},42]"""), seen.toList())
+        assertEquals(1, reads.get())
+    }
+
+    @Test
+    fun hardRejectionCanRemeasureListBesideConsumedSequenceInSameProperty() {
+        val mutable = mutableListOf("x".repeat(6 * 1024 * 1024))
+        val iterator = listOf(1, 2).iterator()
+        val data = mapOf("items" to sequence { yieldAll(iterator) }, "mutable" to mutable)
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/goals/0/properties/data").toString()) }
+        context.track("first", mapOf("data" to data, "text" to "z".repeat(5 * 1024 * 1024)))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        mutable[0] = "small"
+        context.publish().join()
+        assertEquals(listOf("""{"items":[1,2],"mutable":["small"]}"""), seen.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
     @Test
     fun interruptedOneShotSourceResumesAfterRepeatedHardRejections() {
         val item = mutableListOf("x".repeat(11 * 1024 * 1024))
