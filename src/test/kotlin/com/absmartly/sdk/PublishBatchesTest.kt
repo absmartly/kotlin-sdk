@@ -478,6 +478,63 @@ class PublishBatchesTest {
     }
 
     @Test
+    fun closeCanReadOneShotAttributesBeforeQueuedPublish() {
+        val tasks = LinkedBlockingQueue<Runnable>()
+        val config = clientConfig().setExecutor(Executor { tasks.add(it) })
+        val values = CopyOnWriteArrayList<String>()
+        inspect = { values.add(it.at("/attributes/0/value").toString()) }
+        ABsmartly.create(ABSmartlyConfig.create().setClient(Client.create(config))).use { sdk ->
+            val ctx = sdk.createContextWith(ContextConfig.create().setUnit("user", "1").setPublishDelay(-1), ContextData())
+            ctx.setAttribute("ids", listOf(1, 2).iterator().asSequence())
+            ctx.track("first", null)
+            val queued = ctx.publish()
+            assertEquals(1, tasks.size)
+            ctx.track("second", null)
+            ctx.close()
+            queued.get(5, TimeUnit.SECONDS)
+            tasks.remove().run()
+            assertEquals(0, ctx.pendingCount)
+            assertEquals(listOf(listOf("second"), listOf("first")), requests.toList())
+            assertEquals(List(2) { "[1,2]" }, values.toList())
+        }
+    }
+
+    @Test
+    fun retainsOneShotAttributesSkippedByAnOversizedEnvelope() {
+        val names = mutableListOf("small")
+        val ids = java.util.stream.Stream.of(1, 2)
+        val values = CopyOnWriteArrayList<String>()
+        inspect = { values.add(it.at("/attributes/1/value").toString()) }
+        context.setAttribute("names", names)
+        context.setAttribute("ids", Iterable { ids.iterator() })
+        context.track("first", null)
+        context.publish().join()
+        names[0] = "z".repeat(11 * 1024 * 1024)
+        context.track("second", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        names[0] = "small"
+        context.publish().join()
+        assertEquals(listOf(listOf("first"), listOf("second")), requests.toList())
+        assertEquals(List(2) { "[1,2]" }, values.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun retainsOneShotSourceWhenNestedAttributeIsTemporarilyAbsent() {
+        val ids = listOf(1, 2).iterator().asSequence()
+        val user = mutableMapOf("ids" to ids)
+        val values = CopyOnWriteArrayList<String>()
+        inspect = { values.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("user", user)
+        for (i in 1..3) {
+            if (i == 2) user.clear() else user["ids"] = ids
+            context.track("g$i", null)
+            context.publish().join()
+        }
+        assertEquals(listOf("""{"ids":[1,2]}""", "{}", """{"ids":[1,2]}"""), values.toList())
+    }
+
+    @Test
     fun overlappingFlushReadsCurrentLazyAttributes() {
         val names = mutableListOf("before")
         val seen = CopyOnWriteArrayList<String>()

@@ -61,43 +61,46 @@ class DefaultContextEventSerializer : ContextEventSerializer {
     }
 
     private class Records {
-        var histories: MutableMap<ReplayKey, History>? = null
+        val opened = mutableMapOf<ReplayKey, History>()
+        val histories = mutableMapOf<ReplayKey, History>()
+
+        fun history(source: Iterator<*>) = histories.getOrPut(ReplayKey(source)) { History() }
     }
 
     private class ReplayValue(
         val value: Any,
-        private val records: Records = Records(),
-        private var previous: Map<ReplayKey, Iterator<*>>? = null
+        private val records: Records = Records()
     ) {
         private val sources = mutableMapOf<ReplayKey, Iterator<*>>()
         var oversized = false
 
-        fun nextFlush() = ReplayValue(value, records, sources)
+        fun nextFlush() = ReplayValue(value, records)
 
         fun source(value: Any, create: () -> Iterator<*>): Iterator<*> {
             val key = ReplayKey(value)
             val cached = sources[key]
-            if (cached != null && records.histories?.get(ReplayKey(cached))?.failure == null) return cached
+            if (cached != null && records.history(cached).failure == null) return cached
             val opened = try {
                 create()
             } catch (consumed: IllegalStateException) {
-                cached ?: previous?.get(key) ?: throw consumed
+                val history = records.opened[key] ?: throw consumed
+                history.reopen().also { records.histories[ReplayKey(it)] = history }
             }
+            val history = records.history(opened)
+            records.opened.put(key, history)?.unfinished = null
+            if (!history.complete && history.failure == null) history.unfinished = opened
             sources[key] = opened
             return opened
         }
 
-        fun cursor(source: Iterator<*>): Iterator<*> {
-            val cache = records.histories ?: mutableMapOf<ReplayKey, History>().also { records.histories = it }
-            return cache.getOrPut(ReplayKey(source)) { History() }.cursor(source)
-        }
+        fun cursor(source: Iterator<*>): Iterator<*> = records.history(source).cursor(source)
 
         fun write(gen: JsonGenerator, provider: SerializerProvider, property: BeanProperty?) = synchronized(records) {
             sources.keys.removeIf { it.get() == null }
-            records.histories?.keys?.removeIf { it.get() == null }
+            records.histories.keys.removeIf { it.get() == null }
+            records.opened.keys.removeIf { it.get() == null }
             if (oversized) {
-                previous = sources.toMap()
-                sources.values.removeIf { records.histories?.get(ReplayKey(it))?.complete == false }
+                sources.values.removeIf { !records.history(it).complete }
                 oversized = false
             }
             val key = ReplayValue::class.java
@@ -118,6 +121,13 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         var complete = false
             private set
 
+        var unfinished: Iterator<*>? = null
+
+        fun reopen(): Iterator<*> {
+            failure?.let { throw it }
+            return unfinished ?: items.iterator()
+        }
+
         fun cursor(source: Iterator<*>): Iterator<Any?> = iterator {
             var index = 0
             while (true) {
@@ -126,11 +136,13 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                     if (complete) break
                     try {
                         if (!source.hasNext()) {
+                            unfinished = null
                             complete = true
                             break
                         }
                         items.add(source.next())
                     } catch (error: Exception) {
+                        unfinished = null
                         failure = error
                         throw error
                     }
