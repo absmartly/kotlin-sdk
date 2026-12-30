@@ -31,9 +31,9 @@ class Client private constructor(config: ClientConfig, private val httpClient: H
     private val url: String
     private val query: Map<String, String>
     private val headers: Map<String, String>
-    private val executor: Executor?
+    internal val executor: Executor
     private var deserializer: ContextDataDeserializer
-    private val serializer: ContextEventSerializer
+    internal val serializer: ContextEventSerializer
 
     // The configured application and environment names, made available to audiences and rule conditions.
     val application: String
@@ -70,7 +70,7 @@ class Client private constructor(config: ClientConfig, private val httpClient: H
         this.applicationVersion = config.applicationVersion ?: "0"
 
         url = "$endpoint/context"
-        executor = config.executor
+        executor = config.executor ?: ForkJoinPool.commonPool()
         deserializer = config.deserializer ?: DefaultContextDataDeserializer()
         serializer = config.serializer ?: DefaultContextEventSerializer()
 
@@ -107,16 +107,17 @@ class Client private constructor(config: ClientConfig, private val httpClient: H
 
     fun publish(event: PublishEvent): CompletableFuture<Void> = publishBatch(event, null)
 
-    internal fun publishBatch(event: PublishEvent, limit: Int?): CompletableFuture<Void> {
+    internal fun publishBatch(event: PublishEvent, limit: Int?, checkEnvelope: Boolean = false): CompletableFuture<Void> {
         return CompletableFuture.supplyAsync({
             val content = if (limit != null && serializer is DefaultContextEventSerializer) {
+                if (checkEnvelope) serializer.checkEnvelope(event)
                 serializer.serializeBatch(event, limit)
             } else {
                 serializer.serialize(event) ?: throw IllegalStateException("Failed to serialize publish event")
             }
             if (limit != null && content.size > limit) throw PublishSizeLimit()
             content
-        }, executor ?: ForkJoinPool.commonPool()).thenCompose { content ->
+        }, executor).thenCompose { content ->
             httpClient.put(url, null, headers, content)
         }.thenAccept { response ->
             val code = response.statusCode

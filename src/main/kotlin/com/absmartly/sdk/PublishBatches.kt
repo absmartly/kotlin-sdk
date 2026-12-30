@@ -2,6 +2,12 @@ package com.absmartly.sdk
 
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executor
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicInteger
+
+internal const val MAX_PUBLISH_BYTES = 10 * 1024 * 1024
 
 internal class PublishSizeLimit : Exception("Publish request exceeds the collector body limit")
 internal class PublishRejected(message: String) : Exception(message)
@@ -35,13 +41,30 @@ internal class PublishBatches(
     private val rejectedGoals = mutableListOf<GoalAchievement>()
     private val result = CompletableFuture<Void>()
 
-    private fun remainingExposures() = exposures.drop(exposureOffset)
-    private fun remainingGoals() = goals.drop(goalOffset)
-    fun pendingExposures() = postponed?.exposures ?: remainingExposures()
-    fun pendingGoals() = postponed?.goals ?: remainingGoals()
+    private var checkEnvelope = true
+    private val callbacks = ConcurrentLinkedQueue<Runnable>()
+    private val scheduled = AtomicInteger()
+    private val continuation = Executor { command ->
+        callbacks.add(command)
+        if (scheduled.getAndIncrement() == 0) {
+            val drain = Runnable {
+                do {
+                    callbacks.remove().run()
+                } while (scheduled.decrementAndGet() != 0)
+            }
+            try {
+                publisher.client.executor.execute(drain)
+            } catch (_: RejectedExecutionException) {
+                drain.run()
+            }
+        }
+    }
+
+    private fun remainingEvents() = DeferredEvents(exposures.drop(exposureOffset), goals.drop(goalOffset))
+    fun pending() = postponed ?: remainingEvents()
 
     fun retry(): DeferredEvents {
-        val remaining = if (postponed == null) deferred else DeferredEvents(remainingExposures(), remainingGoals())
+        val remaining = if (postponed == null) deferred else remainingEvents()
         return DeferredEvents(remaining.exposures + rejectedExposures, remaining.goals + rejectedGoals)
     }
 
@@ -53,7 +76,7 @@ internal class PublishBatches(
     private fun next(requested: Int) {
         val switch = remaining == 0 || consecutiveRejections >= 2 || attemptsLeft == 2
         if (postponed == null && deferred.size != 0 && switch) {
-            postponed = DeferredEvents(remainingExposures(), remainingGoals())
+            postponed = remainingEvents()
             if (remaining != 0 && firstFailure == null) firstFailure = remoteFailure
             consecutiveRejections = 0
             exposures = deferred.exposures
@@ -86,7 +109,9 @@ internal class PublishBatches(
             goals = if (goalCount > 0) goals.subList(goalOffset, goalOffset + goalCount).toList() else null
         )
         try {
-            publisher.publishBatch(batch, width == 1).handleAsync { _, error ->
+            val request = publisher.publishBatch(batch, width == 1, checkEnvelope)
+            checkEnvelope = false
+            request.handleAsync({ _, error ->
                 if (error == null) {
                     exposureOffset += exposureCount
                     goalOffset += goalCount
@@ -97,7 +122,7 @@ internal class PublishBatches(
                 } else {
                     failed(width, exposureCount, if (error is CompletionException) error.cause ?: error else error)
                 }
-            }.exceptionally {
+            }, continuation).exceptionally {
                 result.completeExceptionally(it)
                 kotlin.Unit
             }

@@ -1,11 +1,19 @@
 package com.absmartly.sdk
 
+import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.sun.net.httpserver.HttpServer
+import java.io.ByteArrayOutputStream
+import java.io.PrintStream
 import java.net.InetSocketAddress
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -19,11 +27,14 @@ class PublishBatchesTest {
     private val delivered = CopyOnWriteArrayList<List<String>>()
     private val fields = CopyOnWriteArrayList<Set<String>>()
     private val sizes = CopyOnWriteArrayList<Int>()
+    @Volatile private var inspect: (JsonNode) -> kotlin.Unit = {}
+    @Volatile private var onPublish: (PublishEvent) -> kotlin.Unit = {}
     @Volatile private var respond: (Int) -> Int = { 200 }
     private val sdk = ABsmartly.builder()
         .eventLogger(object : ContextEventLogger {
             override fun handleEvent(context: Context, type: ContextEventLogger.EventType, data: Any?) {
                 if (type == ContextEventLogger.EventType.Publish && data is PublishEvent) {
+                    onPublish(data)
                     delivered.add(data.exposures.orEmpty().map { it.name } + data.goals.orEmpty().map { it.name })
                 }
             }
@@ -39,6 +50,7 @@ class PublishBatchesTest {
         server.createContext("/context") { exchange ->
             val bytes = exchange.requestBody.readBytes()
             val json = mapper.readTree(bytes)
+            inspect(json)
             sizes.add(bytes.size)
             fields.add(json.fieldNames().asSequence().toSet())
             requests.add(listOf("exposures", "goals").flatMap { key -> json.path(key).map { it["name"].asText() } })
@@ -73,6 +85,186 @@ class PublishBatchesTest {
         assertTrue(fields.all { it == setOf("hashed", "publishedAt", "units", "goals") })
         assertTrue(sizes.all { it <= 9 * 1024 * 1024 })
         assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun replaysOneShotPropertiesAfterLocalSplit() {
+        val values = CopyOnWriteArrayList<String>()
+        inspect = { json -> values.add(json.at("/goals/0/properties/items").toString()) }
+        context.track("first", mapOf("items" to listOf(1, 2).iterator()))
+        context.track("large", mapOf("text" to "z".repeat(9 * 1024 * 1024)))
+        val diagnostic = captureErrors { context.publish().join() }
+        assertEquals(listOf(listOf("first"), listOf("large")), requests.toList())
+        assertEquals("[1,2]", values.first())
+        assertEquals("", diagnostic)
+    }
+
+    @Test
+    fun replaysNestedIteratorsAfterRemoteSplitAndRetry() {
+        val values = CopyOnWriteArrayList<String>()
+        inspect = { json -> values.add(json.at("/goals/0/properties/nested/items").toString()) }
+        respond = { if (it == 1) 413 else if (it == 2) 401 else 200 }
+        context.track("first", mapOf("nested" to mapOf("items" to listOf(1, 2).iterator())))
+        context.track("next", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(2, context.pendingCount)
+        context.publish().join()
+        assertEquals(List(3) { "[1,2]" }, values.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun publishLoggerCannotRedactLaterRequestsOrContextAttributes() {
+        val identities = CopyOnWriteArrayList<String>()
+        val labels = CopyOnWriteArrayList<String>()
+        val redactions = AtomicInteger()
+        val label = mutableMapOf("name" to "original")
+        context.setAttribute("user", mapOf("nested" to label))
+        inspect = { json ->
+            identities.add(json.at("/units/0/uid").asText())
+            labels.add(json.at("/attributes/0/value/nested/name").asText())
+        }
+        onPublish = { event ->
+            event.units!!.first().uid = "redacted"
+            val attributes = event.attributes!!.first().value as Map<*, *>
+            val nested = attributes["nested"] as MutableMap<*, *>
+            nested.clear()
+            redactions.incrementAndGet()
+        }
+        repeat(4501) { context.track("g$it", null) }
+        context.publish().join()
+        assertEquals(2, redactions.get())
+        assertEquals(1, identities.toSet().size)
+        assertEquals(listOf("original", "original"), labels.toList())
+        assertEquals("original", label["name"])
+    }
+
+    @Test
+    fun impossibleSharedEnvelopeStopsBeforeScanningGoals() {
+        val reads = AtomicInteger()
+        val oversized = "x".repeat(10 * 1024 * 1024)
+        context.setAttribute("huge", object {
+            val value: String get() {
+                reads.incrementAndGet()
+                return oversized
+            }
+        })
+        val goalReads = AtomicInteger()
+        val property = object {
+            val value: Int get() = goalReads.incrementAndGet()
+        }
+        repeat(16) { context.track("g$it", mapOf("obj" to property)) }
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertTrue(reads.get() in 1..2, "metadata serialized ${reads.get()} times")
+        assertEquals(0, goalReads.get())
+        assertTrue(requests.isEmpty())
+        assertEquals(16, context.pendingCount)
+    }
+
+    private fun captureErrors(block: () -> kotlin.Unit): String {
+        val previous = System.err
+        val output = ByteArrayOutputStream()
+        try {
+            System.setErr(PrintStream(output))
+            block()
+        } finally {
+            System.setErr(previous)
+        }
+        return output.toString("UTF-8")
+    }
+
+    @Test
+    fun serializationFailureKeepsTheOriginalExceptionAndSafeDiagnostic() {
+        context.track("private-goal", mapOf("private-key" to Any()))
+        val diagnostic = captureErrors {
+            val error = assertFailsWith<CompletionException> { context.publish().join() }
+            assertTrue(error.cause is IllegalStateException, error.cause.toString())
+            assertEquals("Failed to serialize publish event", error.cause!!.message)
+        }
+        assertEquals("ABSmartly: Failed to serialize publish event", diagnostic.trim())
+        assertEquals(1, context.pendingCount)
+        assertTrue(requests.isEmpty())
+    }
+
+    @Test
+    fun automaticPublishingReportsSerializationFailureWithoutALogger() {
+        val config = ClientConfig.create().setEndpoint("http://127.0.0.1:${server.address.port}")
+            .setAPIKey("test").setApplication("app").setEnvironment("test")
+        val observed = CountDownLatch(1)
+        val output = ByteArrayOutputStream()
+        val previous = System.err
+        ABsmartly.create(ABSmartlyConfig.create().setClient(Client.create(config))).use { automatic ->
+            val ctx = automatic.createContextWith(ContextConfig.create().setUnit("user", "1").setPublishDelay(25), ContextData())
+            try {
+                System.setErr(object : PrintStream(output) {
+                    override fun println(message: String?) {
+                        super.println(message)
+                        if (message?.contains("Failed to serialize publish event") == true) observed.countDown()
+                    }
+                })
+                ctx.track("private-goal", mapOf("secret" to Any()))
+                assertTrue(observed.await(5, TimeUnit.SECONDS))
+            } finally {
+                System.setErr(previous)
+            }
+        }
+        assertTrue(output.toString("UTF-8").trim().lines().all { it == "ABSmartly: Failed to serialize publish event" })
+        assertTrue(requests.isEmpty())
+    }
+
+    @Test
+    fun batchContinuationUsesTheConfiguredExecutor() {
+        val executor = Executors.newSingleThreadExecutor { Thread(it, "publish-worker") }
+        val config = ClientConfig.create().setEndpoint("http://127.0.0.1:${server.address.port}")
+            .setAPIKey("test").setApplication("app").setEnvironment("test").setExecutor(executor)
+        val workers = CopyOnWriteArrayList<String>()
+        val logger = object : ContextEventLogger {
+            override fun handleEvent(context: Context, type: ContextEventLogger.EventType, data: Any?) {
+                if (type == ContextEventLogger.EventType.Publish) workers.add(Thread.currentThread().name)
+            }
+        }
+        try {
+            ABsmartly.create(ABSmartlyConfig.create().setClient(Client.create(config)).setContextEventLogger(logger)).use { sdk ->
+                val ctx = sdk.createContextWith(ContextConfig.create().setUnit("user", "1").setPublishDelay(-1), ContextData())
+                respond = { if (it == 1) 413 else 200 }
+                ctx.track("a", null)
+                ctx.track("b", null)
+                ctx.publish().get(10, TimeUnit.SECONDS)
+                assertEquals(listOf("publish-worker", "publish-worker"), workers.toList())
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun directExecutorDrainsThousandsOfSynchronousCompletionsWithoutRecursion() {
+        val sent = AtomicInteger()
+        val caller = Thread.currentThread()
+        val http = object : HTTPClient {
+            override fun get(url: String, query: Map<String, String>?, headers: Map<String, String>?) = error("Unexpected GET")
+            override fun post(url: String, query: Map<String, String>?, headers: Map<String, String>?, body: ByteArray) = error("Unexpected POST")
+            override fun put(url: String, query: Map<String, String>?, headers: Map<String, String>?, body: ByteArray): CompletableFuture<HTTPClient.Response> {
+                check(Thread.currentThread() === caller)
+                sent.incrementAndGet()
+                return CompletableFuture.completedFuture(HTTPClient.Response(200, "OK", "application/json", ByteArray(0)))
+            }
+            override fun close() {}
+        }
+        val oversize = ByteArray(9 * 1024 * 1024 + 1)
+        val serializer = object : ContextEventSerializer {
+            override fun serialize(event: PublishEvent) = if (event.goals!!.size > 1) oversize else byteArrayOf(1)
+        }
+        val config = ClientConfig.create().setEndpoint("https://example.test")
+            .setAPIKey("test").setApplication("app").setEnvironment("test")
+            .setContextEventSerializer(serializer).setExecutor(Executor { it.run() })
+        ABsmartly.create(ABSmartlyConfig.create().setClient(Client.create(config, http))).use { sdk ->
+            val ctx = sdk.createContextWith(ContextConfig.create().setUnit("user", "1").setPublishDelay(-1), ContextData())
+            repeat(4096) { ctx.track("g$it", null) }
+            ctx.publish().get(10, TimeUnit.SECONDS)
+            assertEquals(4096, sent.get())
+            assertEquals(0, ctx.pendingCount)
+        }
     }
 
     @Test

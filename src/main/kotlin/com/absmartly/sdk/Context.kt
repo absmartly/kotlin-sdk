@@ -140,6 +140,8 @@ class Context private constructor(
     private val overrides = ConcurrentHashMap<String, Int>()
     private val cassignments = ConcurrentHashMap<String, Int>()
     private val attributes_ = mutableListOf<Attribute>()
+    private val batchSerializer = (eventHandler as? DefaultContextPublisher)?.client?.serializer as? DefaultContextEventSerializer
+    private val wireAttributes = mutableListOf<Attribute>()
     private val eventLock_ = Any()
     private var exposures_ = mutableListOf<Exposure>()
     private var achievements_ = mutableListOf<GoalAchievement>()
@@ -383,7 +385,9 @@ class Context private constructor(
     fun setAttribute(name: String, value: Any?) {
         checkNotClosed()
         synchronized(attributes_) {
-            attributes_.add(Attribute(name, value, System.currentTimeMillis()))
+            val attribute = Attribute(name, value, System.currentTimeMillis())
+            attributes_.add(attribute)
+            wireAttributes.add(if (batchSerializer == null) attribute else Attribute(name, batchSerializer.replayable(value), attribute.setAt))
         }
         attrsSeq_.incrementAndGet()
     }
@@ -483,12 +487,16 @@ class Context private constructor(
             achievedAt = System.currentTimeMillis(),
             properties = properties?.let { java.util.TreeMap(it) }
         )
+        val values = achievement.properties
+        val queued = if (batchSerializer != null && values != null) {
+            GoalAchievement(goalName, achievement.achievedAt, values.mapValues { batchSerializer.replayable(it.value) })
+        } else achievement
         val lock = lifecycleLock_.readLock()
         lock.lock()
         try {
             checkNotClosed()
             synchronized(eventLock_) {
-                achievements_.add(achievement)
+                achievements_.add(queued)
                 pendingCount_.incrementAndGet()
             }
         } finally {
@@ -497,10 +505,7 @@ class Context private constructor(
         logEvent(ContextEventLogger.EventType.Goal, achievement)
     }
 
-    fun publish(): CompletableFuture<Void> {
-        checkNotClosed()
-        return flush()
-    }
+    fun publish(): CompletableFuture<Void> = flush()
 
     override fun close() {
         if (closed_.get()) return
@@ -928,7 +933,7 @@ class Context private constructor(
         }
 
         val attrList = synchronized(attributes_) {
-            if (attributes_.isEmpty()) null else attributes_.toList()
+            if (wireAttributes.isEmpty()) null else wireAttributes.toList()
         }
 
         // sdk_name and sdk_version only; application and environment are evaluation-only, as the collector attaches
@@ -976,7 +981,10 @@ class Context private constructor(
         if (eventHandler is DefaultContextPublisher) {
             val batches = PublishBatches(event, deferred, eventHandler) { logEvent(ContextEventLogger.EventType.Publish, it) }
             return batches.publish().whenComplete { _, error ->
-                if (error != null) restore(batches.pendingExposures(), batches.pendingGoals(), error, batches.retry())
+                if (error != null) {
+                    val pending = batches.pending()
+                    restore(pending.exposures, pending.goals, error, batches.retry())
+                }
             }
         }
 
@@ -990,6 +998,17 @@ class Context private constructor(
             if (error != null) restore(exposureList, goalList, error)
             else logEvent(ContextEventLogger.EventType.Publish, event)
         }
+    }
+
+    private fun notification(batch: PublishEvent): PublishEvent {
+        fun copy(value: Any?): Any? = if (batchSerializer != null) batchSerializer.notificationValue(value)
+            else objectMapper.convertValue(value, Any::class.java)
+        batch.units = batch.units?.map { Unit(it.type, it.uid) }
+        batch.attributes = batch.attributes?.map { Attribute(it.name, copy(it.value), it.setAt) }
+        batch.goals = batch.goals?.map { goal ->
+            GoalAchievement(goal.name, goal.achievedAt, goal.properties?.mapValues { copy(it.value) })
+        }
+        return batch
     }
 
     private fun getUnitHash(unitType: String, uid: Any): ByteArray {
@@ -1039,7 +1058,11 @@ class Context private constructor(
 
     private fun logEvent(type: ContextEventLogger.EventType, data: Any?) {
         try {
-            eventLogger?.handleEvent(this, type, data)
+            val logger = eventLogger ?: return
+            val payload = if (type == ContextEventLogger.EventType.Publish && data is PublishEvent && eventHandler is DefaultContextPublisher) {
+                notification(data)
+            } else data
+            logger.handleEvent(this, type, payload)
         } catch (_: Exception) {
         }
     }
