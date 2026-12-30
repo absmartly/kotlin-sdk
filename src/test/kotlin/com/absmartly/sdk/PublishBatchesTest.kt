@@ -966,6 +966,136 @@ class PublishBatchesTest {
     }
 
     @Test
+    fun retryAfterPartialAcceptanceKeepsMeasuredAttribute() {
+        val reads = AtomicInteger()
+        val seen = CopyOnWriteArrayList<String>()
+        val confirmed = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value/items").toString()) }
+        onPublish = { event ->
+            val data = event.attributes!!.single().value as Map<*, *>
+            confirmed.add(mapper.writeValueAsString(data["items"]))
+        }
+        respond = {
+            when (it) {
+                1 -> 413
+                3 -> 500
+                else -> 200
+            }
+        }
+        context.setAttribute("data", MappedItems(reads))
+        context.track("first", null)
+        context.track("second", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        context.publish().join()
+        assertEquals(List(4) { "[1,2]" }, seen.toList())
+        assertEquals(List(2) { "[1,2]" }, confirmed.toList())
+        assertEquals(1, reads.get())
+        assertEquals(listOf(listOf("first"), listOf("second")), delivered.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun wrappedOneShotAttributesSurviveNewTrackingAfterRejection() {
+        val once = listOf(1, 2).iterator().asSequence().asIterable()
+        val stream = listOf(1, 2).stream()
+        val mapped = Sequence { stream.iterator() }.map { it }
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        respond = { if (it == 1) 401 else 200 }
+        context.setAttribute("values", listOf(once, mapped))
+        context.track("first", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        context.track("second", null)
+        context.publish().join()
+        context.track("third", null)
+        context.publish().join()
+        assertEquals(List(3) { "[[1,2],[1,2]]" }, seen.toList())
+        assertEquals(listOf(listOf("first", "second"), listOf("third")), delivered.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun notificationPreservesFloatingPointTypesAcrossExponentThresholds() {
+        val observed = CopyOnWriteArrayList<Any>()
+        onPublish = { event ->
+            val values = event.goals!!.single().properties!!
+            observed.add(values["amount"] as Double)
+            observed.add((values["nested"] as Map<*, *>)["small"] as Double)
+            observed.add((values["list"] as List<*>).single() as Float)
+            observed.add((values["numbers"] as DoubleArray).toList())
+            observed.add((event.attributes!!.single().value as FloatArray).toList())
+            observed.add((values["linked"] as java.util.LinkedList<*>).single() as Double)
+            observed.add((values["set"] as Set<*>).single() as Float)
+        }
+        context.setAttribute("data", floatArrayOf(2e7f, 0.0001f))
+        context.track("g", mapOf(
+            "amount" to 1e7,
+            "nested" to mapOf("small" to 0.0005),
+            "list" to listOf(2e7f),
+            "numbers" to doubleArrayOf(1e7, 1.5),
+            "linked" to java.util.LinkedList(listOf(1e7)),
+            "set" to linkedSetOf(2e7f)
+        ))
+        context.publish().join()
+        assertEquals(listOf<Any>(1e7, 0.0005, 2e7f, listOf(1e7, 1.5), listOf(2e7f, 0.0001f), 1e7, 2e7f), observed.toList())
+        assertEquals(listOf(listOf("g")), delivered.toList())
+    }
+
+    private class GeneratedRows(private val reads: AtomicInteger) {
+        val rows: List<GeneratedRow> get() = listOf(GeneratedRow(reads.incrementAndGet()))
+    }
+
+    private class GeneratedRow(private val id: Int) {
+        val tags: Sequence<Int> get() = sequence { yield(id) }
+    }
+
+    @Test
+    fun failedRetriesReuseOneSetOfGeneratedAttributeRows() {
+        val reads = AtomicInteger()
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value/rows/0/tags").toString()) }
+        respond = { if (it <= 4) 401 else 200 }
+        context.setAttribute("data", GeneratedRows(reads))
+        context.track("first", null)
+        repeat(4) { assertFailsWith<CompletionException> { context.publish().join() } }
+        context.publish().join()
+        context.track("second", null)
+        context.publish().join()
+        assertEquals(List(5) { "[1]" } + "[2]", seen.toList())
+        assertEquals(2, reads.get())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @com.fasterxml.jackson.annotation.JsonFormat(shape = com.fasterxml.jackson.annotation.JsonFormat.Shape.ARRAY)
+    private class ArrayGetter {
+        private val input = listOf(1, 2).iterator()
+        val items: Sequence<Int> get() = input.asSequence().map { it }
+    }
+
+    private class DrainingGetters {
+        private val input = listOf(1, 2).iterator()
+        private val other = listOf(3, 4).iterator()
+        val items: List<Int> get() = input.asSequence().toList()
+        val wrapped: Any get() = other.asSequence().map { it }
+    }
+
+    @Test
+    fun attributeEnvelopePreservesDrainingBeanFieldsAndElements() {
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = {
+            seen.add(it.at("/attributes/0/value/0/items").toString())
+            seen.add(it.at("/attributes/0/value/0/wrapped").toString())
+            seen.add(it.at("/attributes/0/value/1/0").toString())
+        }
+        context.setAttribute("data", listOf(DrainingGetters(), ArrayGetter()))
+        context.track("first", null)
+        context.publish().join()
+        assertEquals(listOf("[1,2]", "[3,4]", "[1,2]"), seen.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
     fun repeatedNotificationValuesStayIsolatedAndFollowWireEdits() {
         val bytes = byteArrayOf(7)
         val seen = CopyOnWriteArrayList<Byte>()

@@ -95,25 +95,37 @@ class DefaultContextEventSerializer : ContextEventSerializer {
             }
         }
 
-        private fun writeField(bean: Any, gen: JsonGenerator, provider: SerializerProvider, wrapper: ReplayValue) {
-            if (!lazySource) return super.serializeAsField(bean, gen, provider)
+        private fun writeField(
+            bean: Any, gen: JsonGenerator, provider: SerializerProvider, wrapper: ReplayValue, element: Boolean = false
+        ) {
+            if (!lazySource && wrapper.goal && !element) return super.serializeAsField(bean, gen, provider)
             val key = ReplayKey(bean) to this
             val previous = wrapper.pendingField
-            wrapper.pendingField = key
+            if (lazySource) wrapper.pendingField = key
             try {
-                val saved = wrapper.lazyValues.getOrPut(key) {
+                wrapper.visited?.add(key)
+                val saved = wrapper.savedValues.getOrPut(key) {
                     val value = get(bean)
                     Supplier { value }
                 }
-                SavedField(this).serializeAsField(saved, gen, provider)
+                val writer = SavedField(this)
+                if (element) writer.serializeAsElement(saved, gen, provider) else writer.serializeAsField(saved, gen, provider)
             } catch (error: Exception) {
                 if (generateSequence<Throwable>(error) { it.cause }.none { it is PublishSizeLimit }) {
-                    wrapper.lazyValues.remove(key)
+                    wrapper.savedValues.remove(key)
                 }
                 throw error
             } finally {
                 wrapper.pendingField = previous
             }
+        }
+
+        override fun serializeAsElement(bean: Any, gen: JsonGenerator, provider: SerializerProvider) {
+            val wrapper = provider.getAttribute(ReplayValue::class.java) as? ReplayValue
+            if (wrapper == null || gen.outputTarget !is LimitedOutput || provider is PublishProvider && provider.writesObjectId(this)) {
+                return super.serializeAsElement(bean, gen, provider)
+            }
+            writeField(bean, gen, provider, wrapper, element = true)
         }
 
         override fun serializeAsField(bean: Any, gen: JsonGenerator, provider: SerializerProvider) {
@@ -152,7 +164,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
 
     private class FieldRange(val bean: Any, val writer: ReplayField, val start: Int, val end: Int)
 
-    private class LimitedOutput(private var limit: Int) : ByteArrayOutputStream() {
+    private class LimitedOutput(private var limit: Int, val envelope: Boolean) : ByteArrayOutputStream() {
         val fields = mutableListOf<FieldRange>()
 
         fun remember(wrapper: ReplayValue, field: FieldRange) {
@@ -205,7 +217,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         val histories = mutableMapOf<ReplayKey, History>()
         val interrupted = mutableMapOf<History, Read>()
 
-        fun history(source: Iterator<*>) = histories.getOrPut(ReplayKey(source)) { History(source) }
+        fun history(source: Iterator<*>) = histories.getOrPut(ReplayKey(source)) { History() }
 
         fun finish(reads: Map<History, Read>) {
             if (interrupted.isNotEmpty()) {
@@ -237,7 +249,8 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         var objectIds = 0
         var fields: MutableMap<ReplayKey, MutableMap<ReplayField, String>>? = null
         private val sources = mutableMapOf<ReplayKey, Iterator<*>>()
-        val lazyValues = mutableMapOf<Pair<ReplayKey, ReplayField>, Supplier<Any?>>()
+        val savedValues = mutableMapOf<Pair<ReplayKey, ReplayField>, Supplier<Any?>>()
+        var visited: MutableSet<Pair<ReplayKey, ReplayField>>? = null
         var pendingField: Pair<ReplayKey, ReplayField>? = null
         private val reads = mutableMapOf<History, Read>()
         private var oversized = false
@@ -252,8 +265,8 @@ class DefaultContextEventSerializer : ContextEventSerializer {
             } catch (consumed: IllegalStateException) {
                 val history = records.opened[key] ?: throw consumed
                 val origin = consumed.stackTrace.firstOrNull() ?: throw consumed
-                val constrained = value is Sequence<*> && origin.className == onceClass && origin.methodName == "iterator"
-                val stream = history.stream && origin.className == "java.util.stream.AbstractPipeline" && origin.methodName == "spliterator"
+                val constrained = origin.className == onceClass && origin.methodName == "iterator"
+                val stream = origin.className == "java.util.stream.AbstractPipeline" && origin.methodName == "spliterator"
                 if (!constrained && !stream) throw consumed
                 val replay = records.interrupted[history]?.iterator ?: history.reopen()
                 records.histories[ReplayKey(replay)] = history
@@ -274,7 +287,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         fun reject() = synchronized(records) {
             oversized = true
             encoded = null
-            lazyValues.clear()
+            savedValues.clear()
             fields?.values?.forEach { properties -> properties.keys.removeIf { !it.lazySource } }
             sources.replaceAll { _, iterator ->
                 val history = records.history(iterator)
@@ -285,16 +298,24 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         fun release() {
             encoded = null
             fields = null
-            lazyValues.clear()
+            savedValues.clear()
             sources.clear()
             records.histories.clear()
             records.opened.clear()
             records.interrupted.clear()
         }
 
-        fun write(gen: JsonGenerator, provider: SerializerProvider, property: BeanProperty?) = synchronized(records) {
+        private fun retireUnused(complete: Boolean) {
+            val used = visited ?: return
+            var field = 0
+            savedValues.keys.removeIf { (complete || field++ < used.size) && it !in used }
+            var source = 0
+            sources.values.removeIf { (complete || source++ < reads.size) && records.history(it) !in reads }
+        }
+
+        fun write(gen: JsonGenerator, provider: SerializerProvider, property: BeanProperty?): kotlin.Unit = synchronized(records) {
             encoded?.let { return@synchronized gen.writeRawValue(it) }
-            lazyValues.keys.removeIf { it.first.get() == null }
+            savedValues.keys.removeIf { it.first.get() == null }
             fields?.keys?.removeIf { it.get() == null }
             sources.keys.removeIf { it.get() == null }
             records.histories.keys.removeIf { it.get() == null }
@@ -309,23 +330,32 @@ class DefaultContextEventSerializer : ContextEventSerializer {
             try {
                 val serializer = provider.findValueSerializer(value.javaClass, property)
                 val output = gen.outputTarget as? LimitedOutput
+                if ((goal || output?.envelope == true) && (savedValues.isNotEmpty() || sources.isNotEmpty())) {
+                    visited = mutableSetOf()
+                }
                 if (goal && output != null) {
                     output.measure(gen, this) { serializer.serialize(value, gen, provider) }
                 } else {
                     serializer.serialize(value, gen, provider)
+                    retireUnused(complete = true)
                 }
+            } catch (error: Exception) {
+                if (generateSequence<Throwable>(error) { it.cause }.none { it is PublishSizeLimit }) {
+                    retireUnused(complete = false)
+                }
+                throw error
             } finally {
+                visited = null
                 provider.setAttribute(key, parent)
                 records.finish(reads)
-                if (encoded != null) lazyValues.clear()
+                if (encoded != null) savedValues.clear()
                 reads.clear()
                 sources.values.removeIf { records.history(it).failure != null }
             }
         }
     }
 
-    private class History(source: Iterator<*>) {
-        val stream = source.javaClass.enclosingClass == java.util.Spliterators::class.java
+    private class History {
         private val items = mutableListOf<Any?>()
         var failure: Exception? = null
             private set
@@ -467,6 +497,13 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         }
     }
 
+    private fun matchesNumber(original: Number, value: Any?): Boolean = when (original) {
+        is Double, is Float -> if (original.toDouble().isFinite()) {
+            value is Number && original.toString().toBigDecimal().compareTo(value.toString().toBigDecimal()) == 0
+        } else value == original.toString()
+        else -> value is Number && original.toString() == value.toString()
+    }
+
     private fun IdentityHashMap<Any, Any>.typedValue(value: Any?, source: Any?): Any? {
         val original = if (source is ReplayValue) source.value else source
         if (value == null || original == null) return value
@@ -475,14 +512,17 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 original is ByteArray && value is String -> java.util.Base64.getDecoder().decode(value)
                 original is CharArray && value is String -> value.toCharArray()
                 original is Char && value is String -> value.single()
-                original is java.util.Date && (value is Int || value is Long) -> java.util.Date((value as Number).toLong())
+                original is java.util.Date && (value is Int || value is Long) ->
+                    (original.clone() as java.util.Date).apply { time = (value as Number).toLong() }
                 original is java.util.Calendar && (value is Int || value is Long) ->
                     java.util.Calendar.getInstance().apply { timeInMillis = (value as Number).toLong() }
                 original is JsonNode -> reader.valueToTree<JsonNode>(value)
                 original is String && original == value -> original
-                original is Number && value is Number -> when (original) {
+                original is Enum<*> && original.name == value -> original
+                original is java.util.UUID && original.toString() == value -> original
+                original is Number -> when (original) {
                     is Long, is Float, is Double, is Short, is Byte, is java.math.BigInteger, is java.math.BigDecimal ->
-                        if (original.toString() == value.toString()) original else value
+                        if (matchesNumber(original, value)) original else value
                     else -> value
                 }
                 original is Array<*> && value is List<*> -> {
@@ -493,10 +533,24 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 }
                 original.javaClass.isArray && value is List<*> -> {
                     val array = reader.convertValue(value, original.javaClass)
-                    if (reader.writeValueAsString(array) == reader.writeValueAsString(value)) array else value
+                    if (value.indices.all { i ->
+                        val item = java.lang.reflect.Array.get(array, i)
+                        if (item is Number) matchesNumber(item, value[i]) else item == value[i]
+                    }) array else value
                 }
                 original is List<*> && original is RandomAccess && value is List<*> ->
                     value.mapIndexed { i, item -> typedValue(item, original.getOrNull(i)) }
+                original is java.util.LinkedList<*> && value is List<*> -> {
+                    val hints = original.toTypedArray()
+                    value.mapIndexedTo(java.util.LinkedList()) { i, item -> typedValue(item, hints.getOrNull(i)) }
+                }
+                original is Set<*> && value is List<*> -> {
+                    val hints = if (original.javaClass == LinkedHashSet::class.java || original.javaClass == HashSet::class.java) {
+                        original.toTypedArray()
+                    } else emptyArray<Any?>()
+                    val items = value.mapIndexedTo(linkedSetOf()) { i, item -> typedValue(item, hints.getOrNull(i)) }
+                    if (items.size == value.size) items else value
+                }
                 original is Map<*, *> && value is Map<*, *> ->
                     value.mapValues { (key, item) -> typedValue(item, original[key]) }
                 else -> value
@@ -514,7 +568,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
     internal fun checkEnvelope(event: PublishEvent) {
         val minimum = PublishEvent(event.hashed, event.units, event.publishedAt, goals = listOf(GoalAchievement()), attributes = event.attributes)
         try {
-            writeBatch(minimum, MAX_PUBLISH_BYTES)
+            writeBatch(minimum, MAX_PUBLISH_BYTES, envelope = true)
         } catch (_: PublishSizeLimit) {
             event.attributes?.forEach { (it.value as? ReplayValue)?.reject() }
             diagnostic()
@@ -531,8 +585,8 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         throw error
     }
 
-    private fun writeBatch(event: PublishEvent, limit: Int): LimitedOutput {
-        val output = LimitedOutput(limit)
+    private fun writeBatch(event: PublishEvent, limit: Int, envelope: Boolean = false): LimitedOutput {
+        val output = LimitedOutput(limit, envelope)
         try {
             writer.writeValue(output, event)
         } catch (error: Exception) {

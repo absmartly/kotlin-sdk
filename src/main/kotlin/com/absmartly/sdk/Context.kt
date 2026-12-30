@@ -995,18 +995,16 @@ class Context private constructor(
         if (eventHandler is DefaultContextPublisher) {
             val notifications = if (eventLogger != null) ArrayDeque<PublishEvent>() else null
             val snapshots = notifications?.let { IdentityHashMap<Any, Any>() }
-            var accepted = false
             val batches = PublishBatches(
                 event, deferred, eventHandler, checkNotNull(publishExecutor), notifications != null
             ) { batch, notification ->
-                accepted = true
                 if (snapshots != null) batchSerializer?.prepareNotification(batch, notification, snapshots)
                 notifications?.addLast(notification)
                 batchSerializer?.releaseGoals(batch)
             }
             return batches.publish().whenComplete { _, error ->
                 if (error != null) {
-                    if (!accepted && attrList != null && batchSerializer != null) {
+                    if (attrList != null && batchSerializer != null) {
                         synchronized(attributes_) {
                             if (activeAttributes === attrList) activeAttributes = null
                         }
