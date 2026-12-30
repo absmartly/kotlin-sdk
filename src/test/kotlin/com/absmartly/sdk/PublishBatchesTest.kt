@@ -16,10 +16,18 @@ class PublishBatchesTest {
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
     private val mapper = ObjectMapper()
     private val requests = CopyOnWriteArrayList<List<String>>()
+    private val delivered = CopyOnWriteArrayList<List<String>>()
     private val fields = CopyOnWriteArrayList<Set<String>>()
     private val sizes = CopyOnWriteArrayList<Int>()
     @Volatile private var respond: (Int) -> Int = { 200 }
     private val sdk = ABsmartly.builder()
+        .eventLogger(object : ContextEventLogger {
+            override fun handleEvent(context: Context, type: ContextEventLogger.EventType, data: Any?) {
+                if (type == ContextEventLogger.EventType.Publish && data is PublishEvent) {
+                    delivered.add(data.exposures.orEmpty().map { it.name } + data.goals.orEmpty().map { it.name })
+                }
+            }
+        })
         .endpoint("http://127.0.0.1:${server.address.port}")
         .apiKey("test").application("app").environment("test").build()
     private val context = sdk.createContextWith(
@@ -61,6 +69,8 @@ class PublishBatchesTest {
         context.track("g4", payload)
         context.publish().join()
         assertEquals(listOf(listOf("g1", "g2"), listOf("g3", "g4")), requests.drop(2))
+        assertEquals(requests.drop(2), delivered.toList())
+        assertTrue(fields.all { it == setOf("hashed", "publishedAt", "units", "goals") })
         assertTrue(sizes.all { it <= 9 * 1024 * 1024 })
         assertEquals(0, context.pendingCount)
     }
@@ -138,9 +148,11 @@ class PublishBatchesTest {
         listOf("a", "b", "c").forEach { context.track(it, null) }
         val failure = assertFailsWith<CompletionException> { context.publish().join() }
         assertTrue(failure.cause!!.message!!.contains("401"))
+        assertEquals(listOf(listOf("exposure", "a")), delivered.toList())
         assertEquals(3, context.pendingCount)
         context.publish().join()
         assertEquals(listOf(listOf("exposure", "a", "b", "c"), listOf("exposure", "a"), listOf("b", "c"), listOf("b", "c", "new")), requests.toList())
+        assertEquals(listOf(requests[1], requests[3]), delivered.toList())
         assertEquals(0, context.pendingCount)
     }
 
