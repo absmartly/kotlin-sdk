@@ -398,6 +398,75 @@ class PublishBatchesTest {
         assertEquals(listOf(expected, expected), actual.toList())
     }
 
+    @JsonTypeInfo(use = JsonTypeInfo.Id.CLASS)
+    private class Entries : Iterator<Int> by listOf(1, 2).iterator()
+
+    private class Basket(val entries: Entries = Entries())
+
+    @Test
+    fun retryPreservesOneShotIterableContentsAndIteratorClassIds() {
+        val actual = CopyOnWriteArrayList<JsonNode>()
+        inspect = { actual.add(it.at("/goals/0/properties")) }
+        val expected = mapper.valueToTree<JsonNode>(mapOf("items" to listOf(1, 2), "basket" to Basket()))
+        val items = listOf(1, 2).iterator()
+        respond = { if (it == 1) 401 else 200 }
+        context.track("purchase", mapOf("items" to Iterable { items }, "basket" to Basket()))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        context.publish().join()
+        assertEquals(listOf(expected, expected), actual.toList())
+    }
+
+    @Test
+    fun replaysOneShotAttributesAndGoalsThroughEnvelopeCheckAndRetry() {
+        fun items(): List<Any> {
+            val stream = java.util.stream.Stream.of(1, 2)
+            return listOf(listOf(1, 2).iterator().asSequence(), Iterable { stream.iterator() })
+        }
+        val values = CopyOnWriteArrayList<String>()
+        inspect = {
+            values.add(it.at("/attributes/0/value").toString())
+            values.add(it.at("/goals/0/properties/items").toString())
+        }
+        respond = { if (it == 1) 401 else 200 }
+        context.setAttribute("items", items())
+        context.track("purchase", mapOf("items" to items()))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        context.publish().join()
+        assertEquals(List(4) { "[[1,2],[1,2]]" }, values.toList())
+    }
+
+    @Test
+    fun independentFlushesSeeEditsThroughRepeatableSequencesAndIterables() {
+        val names = mutableListOf("before")
+        context.setAttribute("names", listOf(names.asSequence(), Iterable { names.iterator() }))
+        val values = CopyOnWriteArrayList<String>()
+        inspect = { values.add(it.at("/attributes/0/value").toString()) }
+        context.track("a", null)
+        context.publish().join()
+        names[0] = "after"
+        context.track("b", null)
+        context.publish().join()
+        assertEquals(listOf("""[["before"],["before"]]""", """[["after"],["after"]]"""), values.toList())
+    }
+
+    @Test
+    fun restoresBeforeNotifyingEvenIfPublishLoggerThrowsAnError() {
+        val observations = CopyOnWriteArrayList<Pair<Int, Int>>()
+        onPublish = {
+            observations.add(requests.size to context.pendingCount)
+            throw AssertionError("logger")
+        }
+        respond = { if (it == 2) 500 else 200 }
+        repeat(4501) { context.track("g$it", null) }
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(listOf(2 to 1), observations.toList())
+        assertEquals(1, context.pendingCount)
+        onPublish = {}
+        context.publish().join()
+        assertEquals(listOf("g4500"), requests.last())
+        assertEquals(0, context.pendingCount)
+    }
+
     @Test
     fun localSplitReplaysTheConsumedPrefixOfAnIterator() {
         val values = CopyOnWriteArrayList<List<Int>>()

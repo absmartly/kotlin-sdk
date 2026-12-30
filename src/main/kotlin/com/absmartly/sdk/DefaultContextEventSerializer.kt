@@ -1,16 +1,22 @@
 package com.absmartly.sdk
 
 import com.fasterxml.jackson.core.JsonGenerator
+import com.fasterxml.jackson.core.JsonToken
 import com.fasterxml.jackson.databind.BeanDescription
 import com.fasterxml.jackson.databind.BeanProperty
+import com.fasterxml.jackson.databind.JavaType
 import com.fasterxml.jackson.databind.JsonSerializer
 import com.fasterxml.jackson.databind.SerializationConfig
 import com.fasterxml.jackson.databind.SerializerProvider
 import com.fasterxml.jackson.databind.jsontype.TypeSerializer
 import com.fasterxml.jackson.databind.module.SimpleModule
+import com.fasterxml.jackson.databind.ser.BeanSerializerFactory
 import com.fasterxml.jackson.databind.ser.BeanSerializerModifier
 import com.fasterxml.jackson.databind.ser.ContextualSerializer
 import com.fasterxml.jackson.databind.ser.impl.IteratorSerializer
+import com.fasterxml.jackson.databind.ser.std.AsArraySerializerBase
+import com.fasterxml.jackson.databind.ser.std.IterableSerializer
+import com.fasterxml.jackson.databind.ser.std.StdDelegatingSerializer
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
@@ -20,10 +26,21 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         SimpleModule().addSerializer(ReplayValue::class.java, ReplaySerializer()).setSerializerModifier(
             object : BeanSerializerModifier() {
                 override fun modifySerializer(config: SerializationConfig, beanDesc: BeanDescription, serializer: JsonSerializer<*>): JsonSerializer<*> =
-                    if (serializer is IteratorSerializer) ReplayIteratorSerializer(serializer) else serializer
+                    ReplaySequenceSerializer.wrap(serializer)
             }
         )
-    ).writerFor(PublishEvent::class.java)
+    ).apply {
+        serializerFactory = object : BeanSerializerFactory((serializerFactory as BeanSerializerFactory).factoryConfig) {
+            override fun createSerializer(provider: SerializerProvider, type: JavaType): JsonSerializer<Any> {
+                val serializer = super.createSerializer(provider, type)
+                if (type.isTypeOrSubTypeOf(Sequence::class.java) && serializer is StdDelegatingSerializer &&
+                    serializer.delegatee is ReplaySequenceSerializer<*>) {
+                    return SequenceSerializer(serializer)
+                }
+                return serializer
+            }
+        }
+    }.writerFor(PublishEvent::class.java)
 
     private class LimitedOutput(private val limit: Int) : ByteArrayOutputStream() {
         override fun write(bytes: ByteArray, off: Int, len: Int) {
@@ -37,22 +54,36 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         }
     }
 
-    private class IteratorKey(source: Iterator<*>) : WeakReference<Iterator<*>>(source) {
+    private class ReplayKey(source: Any) : WeakReference<Any>(source) {
         private val hash = System.identityHashCode(source)
         override fun hashCode() = hash
-        override fun equals(other: Any?) = this === other || other is IteratorKey && get()?.let { it === other.get() } == true
+        override fun equals(other: Any?) = this === other || other is ReplayKey && get()?.let { it === other.get() } == true
     }
 
     private class ReplayValue(val value: Any) {
-        private var histories: MutableMap<IteratorKey, History>? = null
+        private var histories: MutableMap<ReplayKey, History>? = null
+        private var sources: MutableMap<ReplayKey, Iterator<*>>? = null
+
+        fun source(value: Any, create: () -> Iterator<*>): Iterator<*> {
+            val cache = sources ?: mutableMapOf<ReplayKey, Iterator<*>>().also { sources = it }
+            val key = ReplayKey(value)
+            val source = try {
+                create()
+            } catch (consumed: IllegalStateException) {
+                return cache[key] ?: throw consumed
+            }
+            cache[key] = source
+            return source
+        }
 
         fun cursor(source: Iterator<*>): Iterator<*> {
-            val cache = histories ?: mutableMapOf<IteratorKey, History>().also { histories = it }
-            return cache.getOrPut(IteratorKey(source)) { History() }.cursor(source)
+            val cache = histories ?: mutableMapOf<ReplayKey, History>().also { histories = it }
+            return cache.getOrPut(ReplayKey(source)) { History() }.cursor(source)
         }
 
         @Synchronized
         fun write(gen: JsonGenerator, provider: SerializerProvider, property: BeanProperty?) {
+            sources?.keys?.removeIf { it.get() == null }
             histories?.keys?.removeIf { it.get() == null }
             val key = ReplayValue::class.java
             val previous = provider.getAttribute(key)
@@ -97,22 +128,61 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         override fun serialize(wrapper: ReplayValue, gen: JsonGenerator, provider: SerializerProvider) = wrapper.write(gen, provider, property)
     }
 
-    private class ReplayIteratorSerializer(private val delegate: IteratorSerializer) : JsonSerializer<Iterator<*>>(), ContextualSerializer {
+    private class SequenceSerializer(private val delegate: StdDelegatingSerializer) : JsonSerializer<Any>(), ContextualSerializer {
         override fun createContextual(provider: SerializerProvider, property: BeanProperty?) =
-            ReplayIteratorSerializer(delegate.createContextual(provider, property) as IteratorSerializer)
+            SequenceSerializer(delegate.createContextual(provider, property) as StdDelegatingSerializer)
 
-        private fun cursor(value: Iterator<*>, provider: SerializerProvider): Iterator<*> {
-            val wrapper = provider.getAttribute(ReplayValue::class.java) as? ReplayValue
-            return wrapper?.cursor(value) ?: value
+        private fun replay(value: Any, provider: SerializerProvider): Any {
+            val wrapper = provider.getAttribute(ReplayValue::class.java) as? ReplayValue ?: return value
+            val sequence = value as Sequence<*>
+            return Sequence { wrapper.source(sequence, sequence::iterator) }
         }
 
-        override fun isEmpty(provider: SerializerProvider, value: Iterator<*>) = delegate.isEmpty(provider, cursor(value, provider))
+        override fun isEmpty(provider: SerializerProvider, value: Any) = delegate.isEmpty(provider, replay(value, provider))
 
-        override fun serialize(value: Iterator<*>, gen: JsonGenerator, provider: SerializerProvider) =
+        override fun serialize(value: Any, gen: JsonGenerator, provider: SerializerProvider) =
+            delegate.serialize(replay(value, provider), gen, provider)
+
+        override fun serializeWithType(value: Any, gen: JsonGenerator, provider: SerializerProvider, type: TypeSerializer) =
+            delegate.serializeWithType(replay(value, provider), gen, provider, type)
+    }
+
+    private class ReplaySequenceSerializer<T : Any>(
+        private val delegate: AsArraySerializerBase<T>,
+        private val contents: (T, JsonGenerator, SerializerProvider) -> kotlin.Unit,
+        private val replay: (ReplayValue, T) -> T
+    ) : JsonSerializer<T>(), ContextualSerializer {
+        companion object {
+            fun wrap(serializer: JsonSerializer<*>): JsonSerializer<*> = when (serializer) {
+                is IteratorSerializer -> ReplaySequenceSerializer(serializer, serializer::serializeContents) { wrapper, value ->
+                    wrapper.cursor(value)
+                }
+                is IterableSerializer -> ReplaySequenceSerializer(serializer, serializer::serializeContents) { wrapper, value ->
+                    Iterable { wrapper.cursor(wrapper.source(value, value::iterator)) }
+                }
+                else -> serializer
+            }
+        }
+
+        override fun createContextual(provider: SerializerProvider, property: BeanProperty?) =
+            wrap(delegate.createContextual(provider, property))
+
+        private fun cursor(value: T, provider: SerializerProvider): T {
+            val wrapper = provider.getAttribute(ReplayValue::class.java) as? ReplayValue ?: return value
+            return replay(wrapper, value)
+        }
+
+        override fun isEmpty(provider: SerializerProvider, value: T) = delegate.isEmpty(provider, cursor(value, provider))
+
+        override fun serialize(value: T, gen: JsonGenerator, provider: SerializerProvider) =
             delegate.serialize(cursor(value, provider), gen, provider)
 
-        override fun serializeWithType(value: Iterator<*>, gen: JsonGenerator, provider: SerializerProvider, type: TypeSerializer) =
-            delegate.serializeWithType(cursor(value, provider), gen, provider, type)
+        override fun serializeWithType(value: T, gen: JsonGenerator, provider: SerializerProvider, type: TypeSerializer) {
+            val id = type.writeTypePrefix(gen, type.typeId(value, JsonToken.START_ARRAY))
+            gen.assignCurrentValue(value)
+            contents(cursor(value, provider), gen, provider)
+            type.writeTypeSuffix(gen, id)
+        }
     }
 
     internal fun replayable(value: Any?): Any? = when (value) {

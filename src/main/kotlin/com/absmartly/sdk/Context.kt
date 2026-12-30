@@ -971,22 +971,25 @@ class Context private constructor(
             attributes = publishedAttributes
         )
 
-        fun restore(pending: DeferredEvents, error: Throwable, retry: DeferredEvents = DeferredEvents()) {
+        fun restore(pending: DeferredEvents, retry: DeferredEvents = DeferredEvents()) {
             synchronized(eventLock_) {
                 exposures_.addAll(0, pending.exposures)
                 achievements_.addAll(0, pending.goals)
                 deferred_ = DeferredEvents(retry.exposures + deferred_.exposures, retry.goals + deferred_.goals)
                 pendingCount_.addAndGet(pending.size + retry.size)
             }
-            logEvent(ContextEventLogger.EventType.Error, error)
         }
 
         if (eventHandler is DefaultContextPublisher) {
             val notifications = if (eventLogger != null) mutableListOf<PublishEvent>() else null
             val batches = PublishBatches(event, deferred, eventHandler, checkNotNull(publishExecutor)) { notifications?.add(it) }
             return batches.publish().whenComplete { _, error ->
-                notifications?.forEach { logEvent(ContextEventLogger.EventType.Publish, it) }
-                if (error != null) restore(batches.pending(), error, batches.retry())
+                if (error != null) restore(batches.pending(), batches.retry())
+                try {
+                    notifications?.forEach { logEvent(ContextEventLogger.EventType.Publish, it) }
+                } finally {
+                    if (error != null) logEvent(ContextEventLogger.EventType.Error, error)
+                }
             }
         }
 
@@ -997,8 +1000,10 @@ class Context private constructor(
             CompletableFuture<Void>().also { it.completeExceptionally(error) }
         }
         return future.whenComplete { _, error ->
-            if (error != null) restore(DeferredEvents(exposureList, goalList), error)
-            else logEvent(ContextEventLogger.EventType.Publish, event)
+            if (error != null) {
+                restore(DeferredEvents(exposureList, goalList))
+                logEvent(ContextEventLogger.EventType.Error, error)
+            } else logEvent(ContextEventLogger.EventType.Publish, event)
         }
     }
 
