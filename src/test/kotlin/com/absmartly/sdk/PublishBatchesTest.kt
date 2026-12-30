@@ -1308,6 +1308,72 @@ class PublishBatchesTest {
     @Test
     fun jsonValueRetriesConvertedRows() = assertReadRecovery("", ::ConvertedRows)
 
+    private enum class Column(@get:JsonValue val wire: String) {
+        ROWS("rows")
+    }
+
+    private class ExtraColumns(private val source: FlakyRows) {
+        @get:JsonAnyGetter
+        val columns: Map<Column, Any> get() = mapOf(Column.ROWS to source.rows)
+    }
+
+    private class NestedColumns(private val source: FlakyRows) {
+        @get:JsonValue
+        val items: List<Any> get() = listOf(mapOf(Column.ROWS to 1), source.rows)
+    }
+
+    private class TemporaryKey(private val source: FlakyRows) {
+        @get:JsonValue
+        val name: String? get() = if (source.available) "rows" else null
+    }
+
+    @Test
+    fun jsonValueRetriesAnyGetterAfterWritingAnEnumKey() = assertReadRecovery("/rows", ::ExtraColumns)
+
+    @Test
+    fun jsonValueRetriesOuterReaderWhenANestedKeySucceeds() = assertReadRecovery("/1", ::NestedColumns)
+
+    @Test
+    fun jsonValueRetriesKeyAfterNullResult() = assertReadRecovery("/rows") {
+        mapOf(TemporaryKey(it) to listOf(1, 2))
+    }
+
+    private class OneShotKey {
+        private val names = listOf("first", "later").iterator()
+
+        @get:com.fasterxml.jackson.annotation.JsonKey
+        val name: String get() = names.next()
+    }
+
+    @Test
+    fun jsonValueKeepsFirstReadOfExplicitMapKey() {
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("values", mapOf(OneShotKey() to 1))
+        context.track("first", null)
+        context.publish().join()
+        assertEquals(listOf("""{"first":1}"""), seen.toList())
+    }
+
+    @Test
+    fun jsonValueKeepsDrainedSiblingWhenFailuresMoveAcrossThreeReaders() {
+        val sources = List(4) { JsonValueSource() }
+        val reads = AtomicInteger()
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/goals/0/properties/data/2").toString()) }
+        val values = sources.mapTo(mutableListOf<Any>(), ::LiveRows)
+        values.add(2, JsonValueItems(reads))
+        context.track("first", mapOf("data" to values))
+        for (failing in listOf(3, 0, 1)) {
+            sources.forEachIndexed { index, source -> source.available = index != failing }
+            assertFailsWith<CompletionException> { context.publish().join() }
+        }
+        sources.forEach { it.available = true }
+        context.publish().join()
+        assertEquals(listOf("[1,2]"), seen.toList())
+        assertEquals(1, reads.get())
+    }
+
     private class LiveRows(private val source: JsonValueSource) {
         @get:JsonValue
         val row = object {

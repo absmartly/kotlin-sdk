@@ -70,6 +70,10 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                     return properties
                 }
 
+                override fun modifyKeySerializer(
+                    config: SerializationConfig, type: JavaType, beanDesc: BeanDescription, serializer: JsonSerializer<*>
+                ): JsonSerializer<*> = if (serializer is JsonValueSerializer) ReplayAnnotated(serializer) else serializer
+
                 override fun modifySerializer(config: SerializationConfig, beanDesc: BeanDescription, serializer: JsonSerializer<*>): JsonSerializer<*> =
                     if (serializer is BeanSerializerBase && beanDesc.findAnyGetter() is ValueAccessor) ReplayAnnotated(serializer)
                     else ReplaySequenceSerializer.wrap(serializer)
@@ -106,6 +110,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
             override fun constructPropertyCollector(
                 config: MapperConfig<*>, owner: AnnotatedClass, type: JavaType, serialize: Boolean, naming: AccessorNamingStrategy
             ) = object : POJOPropertiesCollector(config, serialize, type, owner, naming) {
+                override fun getJsonKeyAccessor() = super.getJsonKeyAccessor()?.let { ValueAccessor(it, activeValue) }
                 override fun getJsonValueAccessor() = super.getJsonValueAccessor()?.let { ValueAccessor(it, activeValue) }
                 override fun getAnyGetterMethod() = super.getAnyGetterMethod()?.let { ValueAccessor(it, activeValue) }
             }
@@ -356,7 +361,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         var objectIds = 0
         var fields: MutableMap<ReplayKey, MutableMap<ReplayField, String>>? = null
         private val sources = mutableMapOf<ReplayKey, Iterator<*>>()
-        private val savedValues = mutableMapOf<Pair<ReplayKey, AnnotatedMember>, Supplier<Any?>>()
+        private val savedValues = mutableMapOf<Pair<ReplayKey, AnnotatedMember>, Supplier<Any?>?>()
         private var visited: MutableSet<Pair<ReplayKey, AnnotatedMember>>? = null
         var pendingField: Pair<ReplayKey, ReplayField>? = null
         var pendingAccessor: Pair<ReplayKey, AnnotatedMember>? = null
@@ -366,15 +371,16 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         fun nextFlush() = ReplayValue(value, records)
 
         fun saved(key: Pair<ReplayKey, AnnotatedMember>, read: () -> Any?): Supplier<Any?> {
-            return savedValues.getOrPut(key) {
+            val saved = savedValues[key] ?: run {
                 val value = read()
-                Supplier { value }
-            }.also { visited?.add(key) }
+                Supplier { value }.also { savedValues[key] = it }
+            }
+            visited?.add(key)
+            return saved
         }
 
         fun forget(key: Pair<ReplayKey, AnnotatedMember>) {
-            savedValues.remove(key)
-            visited?.remove(key)
+            if (key in savedValues) savedValues[key] = null
         }
 
         fun beginField(bean: Any) {
