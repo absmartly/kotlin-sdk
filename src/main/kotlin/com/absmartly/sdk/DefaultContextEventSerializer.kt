@@ -85,6 +85,15 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         override fun serializeAsField(bean: Any, gen: JsonGenerator, provider: SerializerProvider) {
             val wrapper = provider.getAttribute(ReplayValue::class.java) as? ReplayValue
             val output = gen.outputTarget as? LimitedOutput
+            if (wrapper != null && !wrapper.goal && lazySource) {
+                val previous = wrapper.pendingField
+                wrapper.pendingField = ReplayKey(bean) to this
+                try {
+                    return super.serializeAsField(bean, gen, provider)
+                } finally {
+                    wrapper.pendingField = previous
+                }
+            }
             if (wrapper == null || !wrapper.goal || output == null || provider is PublishProvider && provider.writesObjectId(this)) {
                 return super.serializeAsField(bean, gen, provider)
             }
@@ -163,7 +172,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         override fun equals(other: Any?) = this === other || other is ReplayKey && get()?.let { it === other.get() } == true
     }
 
-    private class Read(val index: Int, val iterator: Iterator<*>)
+    private class Read(val index: Int, val iterator: Iterator<*>, val field: Pair<ReplayKey, ReplayField>?)
 
     private class Records {
         val opened = mutableMapOf<ReplayKey, History>()
@@ -175,9 +184,12 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         fun finish(reads: Map<History, Read>) {
             if (interrupted.isNotEmpty()) {
                 val covered = if (reads.keys.any { it.incomplete }) reads.size else 0
+                val completedFields = reads.mapNotNullTo(mutableSetOf()) { (history, read) ->
+                    if (history.complete) read.field else null
+                }
                 val live = opened.values.toSet()
                 interrupted.entries.removeIf { (history, read) ->
-                    read.index < covered || history !in live || !history.incomplete
+                    read.index < covered || read.field in completedFields || history !in live || !history.incomplete
                 }
             }
             for ((history, read) in reads) {
@@ -195,6 +207,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         var objectIds = 0
         var fields: MutableMap<ReplayKey, MutableMap<ReplayField, String>>? = null
         private val sources = mutableMapOf<ReplayKey, Iterator<*>>()
+        var pendingField: Pair<ReplayKey, ReplayField>? = null
         private val reads = mutableMapOf<History, Read>()
         private var oversized = false
 
@@ -216,7 +229,8 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 records.opened[key] = history
                 sources[key] = opened
             }
-            reads.getOrPut(history) { Read(reads.size, opened) }
+            reads.getOrPut(history) { Read(reads.size, opened, pendingField) }
+            pendingField = null
             return opened
         }
 
