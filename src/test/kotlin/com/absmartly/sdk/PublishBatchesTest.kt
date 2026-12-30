@@ -304,6 +304,28 @@ class PublishBatchesTest {
     }
 
     @Test
+    fun retriesRecoveredGoalsUnderContinuousRejection() {
+        respond = { 413 }
+        context.track("recovering", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        respond = { if (requests.last().any { it.startsWith("bad") }) 413 else 200 }
+        repeat(4) {
+            context.track("valid$it", null)
+            context.track("bad-a$it", null)
+            context.track("bad-b$it", null)
+            val attempts = requests.size
+            assertFailsWith<CompletionException> { context.publish().join() }
+            assertTrue(requests.size - attempts <= 33)
+        }
+        assertEquals(listOf("recovering", "valid0", "valid1", "valid2", "valid3"), delivered.flatten().sorted())
+        assertEquals(8, context.pendingCount)
+        respond = { 200 }
+        context.publish().join()
+        assertEquals(13, delivered.flatten().toSet().size)
+        assertEquals(13, delivered.flatten().size)
+    }
+
+    @Test
     fun retriesRecoveredGoalsBehindRejectedExposures() {
         respond = { 413 }
         context.track("recovering", null)
@@ -337,6 +359,24 @@ class PublishBatchesTest {
         respond = { 200 }
         context.publish().join()
         assertEquals((0..3).map { "bad$it" }, requests.last().sorted())
+    }
+
+    @Test
+    fun reservesRecoveryAttemptsBeforeTheBudgetRunsOut() {
+        respond = { 413 }
+        context.track("recovering", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        val start = requests.size
+        respond = { if (requests.last().size > 1) 413 else 200 }
+        repeat(64) { context.track("g$it", null) }
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertTrue(requests.size - start <= 33)
+        assertEquals(listOf("recovering"), delivered.last())
+        assertEquals(65, delivered.flatten().size + context.pendingCount)
+        respond = { 200 }
+        context.publish().join()
+        assertEquals(65, delivered.flatten().toSet().size)
+        assertEquals(65, delivered.flatten().size)
     }
 
     @Test
