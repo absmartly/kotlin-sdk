@@ -67,22 +67,24 @@ class DefaultContextEventSerializer : ContextEventSerializer {
     private class ReplayValue(
         val value: Any,
         private val records: Records = Records(),
-        private val previous: Map<ReplayKey, Iterator<*>>? = null
+        private var previous: Map<ReplayKey, Iterator<*>>? = null
     ) {
-        @Volatile private var sources: MutableMap<ReplayKey, Iterator<*>>? = null
+        private val sources = mutableMapOf<ReplayKey, Iterator<*>>()
+        var oversized = false
 
-        fun nextFlush(): ReplayValue = sources?.let { ReplayValue(value, records, it) } ?: this
+        fun nextFlush() = ReplayValue(value, records, sources)
 
         fun source(value: Any, create: () -> Iterator<*>): Iterator<*> {
-            val cache = sources ?: mutableMapOf<ReplayKey, Iterator<*>>().also { sources = it }
             val key = ReplayKey(value)
-            return cache.getOrPut(key) {
-                try {
-                    create()
-                } catch (consumed: IllegalStateException) {
-                    previous?.get(key) ?: throw consumed
-                }
+            val cached = sources[key]
+            if (cached != null && records.histories?.get(ReplayKey(cached))?.failure == null) return cached
+            val opened = try {
+                create()
+            } catch (consumed: IllegalStateException) {
+                cached ?: previous?.get(key) ?: throw consumed
             }
+            sources[key] = opened
+            return opened
         }
 
         fun cursor(source: Iterator<*>): Iterator<*> {
@@ -91,8 +93,13 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         }
 
         fun write(gen: JsonGenerator, provider: SerializerProvider, property: BeanProperty?) = synchronized(records) {
-            sources?.keys?.removeIf { it.get() == null }
+            sources.keys.removeIf { it.get() == null }
             records.histories?.keys?.removeIf { it.get() == null }
+            if (oversized) {
+                previous = sources.toMap()
+                sources.values.removeIf { records.histories?.get(ReplayKey(it))?.complete == false }
+                oversized = false
+            }
             val key = ReplayValue::class.java
             val parent = provider.getAttribute(key)
             provider.setAttribute(key, this)
@@ -106,8 +113,10 @@ class DefaultContextEventSerializer : ContextEventSerializer {
 
     private class History {
         private val items = mutableListOf<Any?>()
-        private var failure: Exception? = null
-        private var complete = false
+        var failure: Exception? = null
+            private set
+        var complete = false
+            private set
 
         fun cursor(source: Iterator<*>): Iterator<Any?> = iterator {
             var index = 0
@@ -200,8 +209,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
 
     internal fun nextFlush(attribute: Attribute): Attribute {
         val wrapper = attribute.value as? ReplayValue ?: return attribute
-        val next = wrapper.nextFlush()
-        return if (next === wrapper) attribute else Attribute(attribute.name, next, attribute.setAt)
+        return Attribute(attribute.name, wrapper.nextFlush(), attribute.setAt)
     }
 
     internal fun notificationValue(value: Any?): Any? = if (value is ReplayValue) value.value else value
@@ -211,12 +219,20 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         try {
             writeBatch(minimum, MAX_PUBLISH_BYTES)
         } catch (_: PublishSizeLimit) {
+            event.attributes?.forEach { (it.value as? ReplayValue)?.oversized = true }
             diagnostic()
             throw IllegalStateException("Publish metadata exceeds the collector body limit")
         }
     }
 
-    internal fun serializeBatch(event: PublishEvent, limit: Int): ByteArray = writeBatch(event, limit).toByteArray()
+    internal fun serializeBatch(event: PublishEvent, limit: Int): ByteArray = try {
+        writeBatch(event, limit).toByteArray()
+    } catch (error: PublishSizeLimit) {
+        if (limit == MAX_PUBLISH_BYTES) {
+            event.goals?.singleOrNull()?.properties?.values?.forEach { (it as? ReplayValue)?.oversized = true }
+        }
+        throw error
+    }
 
     private fun writeBatch(event: PublishEvent, limit: Int): LimitedOutput {
         val output = LimitedOutput(limit)

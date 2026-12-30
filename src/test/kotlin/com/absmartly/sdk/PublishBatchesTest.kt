@@ -478,6 +478,124 @@ class PublishBatchesTest {
     }
 
     @Test
+    fun overlappingFlushReadsCurrentLazyAttributes() {
+        val names = mutableListOf("before")
+        val seen = CopyOnWriteArrayList<String>()
+        val firstReceived = CountDownLatch(1)
+        val secondRead = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        context.setAttribute("names", Iterable {
+            if (names.single() == "after") secondRead.countDown()
+            names.iterator()
+        })
+        inspect = { seen.add(it.at("/attributes/0/value/0").asText()) }
+        respond = {
+            if (it == 1) {
+                firstReceived.countDown()
+                release.await(10, TimeUnit.SECONDS)
+            }
+            200
+        }
+        context.track("first", null)
+        val first = context.publish()
+        val second = try {
+            assertTrue(firstReceived.await(5, TimeUnit.SECONDS))
+            names[0] = "after"
+            context.track("second", null)
+            context.publish().also { assertTrue(secondRead.await(5, TimeUnit.SECONDS)) }
+        } finally {
+            release.countDown()
+        }
+        CompletableFuture.allOf(first, second).get(5, TimeUnit.SECONDS)
+        assertEquals(listOf("before", "after"), seen.toList())
+    }
+
+    @Test
+    fun rejectedGoalDoesNotFreezeLazyAttributesForNewGoals() {
+        val names = mutableListOf("before")
+        val seen = CopyOnWriteArrayList<String>()
+        context.setAttribute("names", names.asSequence())
+        inspect = { seen.add(it.at("/attributes/0/value/0").asText()) }
+        context.track("huge", mapOf("text" to "z".repeat(11 * 1024 * 1024)))
+        context.track("first", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        names[0] = "after"
+        context.track("second", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(listOf("before", "after"), seen.toList())
+        assertEquals(1, context.pendingCount)
+    }
+
+    @Test
+    fun retriesRepeatableSourcesAfterFailedReads() {
+        fun transient(): Sequence<String> {
+            var fail = true
+            return sequence {
+                yield("first")
+                if (fail) {
+                    fail = false
+                    throw ConcurrentModificationException()
+                }
+                yield("second")
+            }
+        }
+        context.setAttribute("names", transient())
+        context.track("first", mapOf("names" to transient()))
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = {
+            seen.add(it.at("/attributes/0/value").toString())
+            seen.add(it.at("/goals/0/properties/names").toString())
+        }
+        repeat(2) { assertFailsWith<CompletionException> { context.publish().join() } }
+        context.track("later", null)
+        context.publish().join()
+        assertEquals(listOf(listOf("first", "later")), requests.toList())
+        assertEquals(List(2) { """["first","second"]""" }, seen.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun oversizedLazyAttributeCanBeReducedBeforeRetry() {
+        val input = mutableListOf("z".repeat(11 * 1024 * 1024))
+        context.setAttribute("names", input.asSequence())
+        context.track("first", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        input[0] = "small"
+        context.publish().join()
+        assertEquals(listOf(listOf("first")), requests.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun oversizedLazyGoalCanBeReducedBeforeRetry() {
+        val input = mutableListOf("z".repeat(11 * 1024 * 1024))
+        val source = listOf(1, 2).iterator()
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/goals/0/properties").toString()) }
+        context.track("first", mapOf("ids" to sequence { yieldAll(source) }, "items" to input.asSequence()))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        input[0] = "small"
+        context.publish().join()
+        assertEquals(listOf("""{"ids":[1,2],"items":["small"]}"""), seen.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun failedSplitRetainsPartiallyReadLazyGoal() {
+        val sizes = CopyOnWriteArrayList<List<Int>>()
+        inspect = { json -> sizes.add(json.at("/goals/0/properties/items").map { it.asText().length }) }
+        val megabyte = 1024 * 1024
+        val items = listOf("x".repeat(2 * megabyte), "tail").iterator()
+        respond = { if (it == 1) 401 else 200 }
+        context.track("first", mapOf("text" to "z".repeat(8 * megabyte)))
+        context.track("second", mapOf("items" to sequence { yieldAll(items) }))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        context.publish().join()
+        assertEquals(listOf(listOf("first"), listOf("first"), listOf("second")), requests.toList())
+        assertEquals(listOf(2 * megabyte, 4), sizes.last())
+    }
+
+    @Test
     fun restoresBeforeNotifyingEvenIfPublishLoggerThrowsAnError() {
         val observations = CopyOnWriteArrayList<Pair<Int, Int>>()
         onPublish = {

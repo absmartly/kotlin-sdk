@@ -143,6 +143,7 @@ class Context private constructor(
     private val attributes_ = mutableListOf<Attribute>()
     private val batchSerializer = (eventHandler as? DefaultContextPublisher)?.client?.serializer as? DefaultContextEventSerializer
     private val wireAttributes = mutableListOf<Attribute>()
+    private var activeAttributes: List<Attribute>? = null
     private val eventLock_ = Any()
     private var exposures_ = mutableListOf<Exposure>()
     private var achievements_ = mutableListOf<GoalAchievement>()
@@ -936,7 +937,12 @@ class Context private constructor(
         }
 
         val attrList = synchronized(attributes_) {
-            if (wireAttributes.isEmpty()) null else wireAttributes.toList()
+            if (wireAttributes.isEmpty()) null else {
+                if (batchSerializer != null && activeAttributes != null) {
+                    wireAttributes.replaceAll(batchSerializer::nextFlush)
+                }
+                wireAttributes.toList().also { activeAttributes = it }
+            }
         }
 
         // sdk_name and sdk_version only; application and environment are evaluation-only, as the collector attaches
@@ -982,16 +988,19 @@ class Context private constructor(
 
         if (eventHandler is DefaultContextPublisher) {
             val notifications = if (eventLogger != null) mutableListOf<PublishEvent>() else null
-            val batches = PublishBatches(event, deferred, eventHandler, checkNotNull(publishExecutor)) { notifications?.add(it) }
+            var accepted = false
+            val batches = PublishBatches(event, deferred, eventHandler, checkNotNull(publishExecutor)) {
+                accepted = true
+                notifications?.add(it)
+            }
             return batches.publish().whenComplete { _, error ->
                 if (error != null) {
-                    restore(batches.pending(), batches.retry())
-                } else if (batchSerializer != null && attrList != null) {
-                    synchronized(attributes_) {
-                        attrList.forEachIndexed { index, attribute ->
-                            if (wireAttributes[index] === attribute) wireAttributes[index] = batchSerializer.nextFlush(attribute)
+                    if (!accepted && attrList != null && batchSerializer != null) {
+                        synchronized(attributes_) {
+                            if (activeAttributes === attrList) activeAttributes = null
                         }
                     }
+                    restore(batches.pending(), batches.retry())
                 }
                 try {
                     notifications?.forEach { logEvent(ContextEventLogger.EventType.Publish, it) }
