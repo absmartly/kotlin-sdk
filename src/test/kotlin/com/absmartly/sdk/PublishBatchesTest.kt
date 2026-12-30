@@ -179,6 +179,110 @@ class PublishBatchesTest {
     }
 
     @Test
+    fun concreteCollectionArraysStayIsolatedFromPublishLogger() {
+        val original = java.util.LinkedList(listOf("original"))
+        val items = arrayOf(original)
+        val seen = CopyOnWriteArrayList<String>()
+        val redactions = AtomicInteger()
+        inspect = { json -> seen.add(json.at("/goals/0/properties/items").toString()) }
+        onPublish = { event ->
+            val array = event.goals!!.single().properties!!["items"] as Array<*>
+            (array.single() as MutableList<*>).clear()
+            redactions.incrementAndGet()
+        }
+        respond = { if (it == 1) 413 else if (it == 3) 500 else 200 }
+        context.track("first", mapOf("items" to items))
+        context.track("second", mapOf("items" to items))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        context.publish().join()
+        assertEquals(listOf(listOf("first", "second"), listOf("first"), listOf("second"), listOf("second")), requests.toList())
+        assertEquals(2, redactions.get())
+        assertEquals(List(4) { """[["original"]]""" }, seen.toList())
+        assertEquals(listOf("original"), original.toList())
+    }
+
+    @Test
+    fun loggerCanRedactNestedArraysOfConcreteMapsWithoutChangingInput() {
+        val original = java.util.TreeMap(mapOf("key" to "original"))
+        val nested = arrayOf(arrayOf(null, original))
+        val redactions = AtomicInteger()
+        onPublish = { event ->
+            val array = event.goals!!.single().properties!!["items"] as Array<*>
+            val row = array.single() as Array<*>
+            (row[1] as MutableMap<*, *>).clear()
+            redactions.incrementAndGet()
+        }
+        context.track("first", mapOf("items" to nested))
+        context.publish().join()
+        assertEquals(1, redactions.get())
+        assertEquals("original", original["key"])
+    }
+
+    private class ChangingValue(private val reads: AtomicInteger) {
+        val next: Int get() = reads.incrementAndGet()
+    }
+
+    @Test
+    fun firstMeasuredGoalSurvivesLocalSplitAndRetry() {
+        val reads = AtomicInteger()
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { json -> seen.add(json.at("/goals/0/properties/bean").toString()) }
+        respond = { if (it == 1) 500 else 200 }
+        context.track("first", mapOf("bean" to ChangingValue(reads)))
+        context.track("second", mapOf("large" to "界".repeat(3 * 1024 * 1024)))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        context.publish().join()
+        assertEquals(listOf(listOf("first"), listOf("first"), listOf("second")), requests.toList())
+        assertEquals(listOf("""{"next":1}""", """{"next":1}""", ""), seen.toList())
+        assertEquals(1, reads.get())
+    }
+
+    @Test
+    fun firstMeasuredGoalSurvivesRemoteSplitAndRetry() {
+        val reads = AtomicInteger()
+        val seen = CopyOnWriteArrayList<String>()
+        val details = mutableMapOf<String, Any>("bean" to ChangingValue(reads), "label" to "original")
+        inspect = { json ->
+            json["goals"].filter { it["name"].asText() == "second" }.forEach {
+                seen.add(it.at("/properties/details").toString())
+            }
+        }
+        respond = {
+            details["label"] = "changed"
+            when (it) {
+                1 -> 413
+                3 -> 500
+                else -> 200
+            }
+        }
+        context.track("first", null)
+        context.track("second", mapOf("details" to details))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        context.publish().join()
+        assertEquals(listOf(listOf("first", "second"), listOf("first"), listOf("second"), listOf("second")), requests.toList())
+        assertEquals(List(3) { """{"bean":{"next":1},"label":"original"}""" }, seen.toList())
+        assertEquals(1, reads.get())
+    }
+
+    @Test
+    fun firstMeasuredGoalKeepsGetterWhenLimitInterruptsASiblingField() {
+        val reads = AtomicInteger()
+        val seen = CopyOnWriteArrayList<Int>()
+        inspect = { json ->
+            val field = json.at("/goals/0/properties/data/bean/next")
+            if (!field.isMissingNode) seen.add(field.intValue())
+        }
+        context.track("first", mapOf("text" to "x".repeat(8 * 1024 * 1024)))
+        context.track("second", mapOf("data" to linkedMapOf("bean" to ChangingValue(reads), "text" to "z".repeat(2 * 1024 * 1024))))
+        context.publish().join()
+        assertEquals(listOf(listOf("first"), listOf("second")), requests.toList())
+        assertEquals(listOf(1), seen.toList())
+        assertEquals(1, reads.get())
+    }
+
+    @Test
     fun notificationPreservesValueTypesAndCopiesNestedArrays() {
         val amount = BigDecimal("12345678901234567.89")
         val numbers = longArrayOf(1, 2)
@@ -705,6 +809,104 @@ class PublishBatchesTest {
         for (path in listOf("/goals/0/properties", "/goals/1/properties", "/attributes/0/value")) {
             assertEquals(expected.at(path), received.single().at(path), path)
         }
+    }
+
+    @Test
+    fun splitRebuildsObjectIdsAndRetainsOtherMeasuredGoalValues() {
+        val first = Identified("first")
+        val second = Identified("second")
+        val reads = AtomicInteger()
+        val properties = mapOf("objects" to listOf(first, second, first), "payment" to Payment(5))
+        val seen = CopyOnWriteArrayList<JsonNode>()
+        inspect = { seen.add(it) }
+        respond = { if (it == 1) 413 else 200 }
+        context.track("first", mapOf("shared" to second))
+        context.track("second", properties + ("computed" to ChangingValue(reads)))
+        context.publish().join()
+        val expected = mapper.readTree(DefaultContextEventSerializer().serialize(PublishEvent(
+            goals = listOf(GoalAchievement("second", properties = properties))
+        )))
+        assertEquals(3, seen.size)
+        for (name in properties.keys) {
+            val path = "/goals/0/properties/$name"
+            assertEquals(expected.at(path), seen.last().at(path))
+        }
+        assertEquals(1, seen.last().at("/goals/0/properties/computed/next").intValue())
+        assertEquals(1, reads.get())
+    }
+
+    @JsonIdentityInfo(generator = ObjectIdGenerators.IntSequenceGenerator::class, property = "id")
+    private class IdentifiedValue(private val reads: AtomicInteger) {
+        val next: Int get() = reads.incrementAndGet()
+    }
+
+    @Test
+    fun identityFieldsKeepFirstGetterResultWhenIdsChangeAcrossSplit() {
+        val reads = AtomicInteger()
+        val value = IdentifiedValue(reads)
+        val sibling = AtomicInteger()
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { json ->
+            json["goals"].filter { it["name"].asText() == "second" }.forEach {
+                seen.add(it.at("/properties/data").toString())
+            }
+        }
+        respond = { if (it == 1) 413 else if (it == 3) 500 else 200 }
+        context.track("first", mapOf("other" to Identified("first")))
+        context.track("second", mapOf("data" to listOf(ChangingValue(sibling), value, value)))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        context.publish().join()
+        val initial = """[{"next":1},{"id":2,"next":1},2]"""
+        val split = """[{"next":1},{"id":1,"next":1},1]"""
+        assertEquals(listOf(initial, split, split), seen.toList())
+        assertEquals(1, sibling.get())
+        assertEquals(1, reads.get())
+    }
+
+    @Test
+    fun locallyImpossibleGoalCanBeReducedBeforeRetry() {
+        val payload = mutableListOf("x".repeat(6 * 1024 * 1024))
+        context.track("first", mapOf("payload" to payload, "text" to "y".repeat(5 * 1024 * 1024)))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        payload[0] = "small"
+        context.publish().join()
+        assertEquals(listOf(listOf("first")), requests.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun interruptedOneShotSourceResumesAfterRepeatedHardRejections() {
+        val item = mutableListOf("x".repeat(11 * 1024 * 1024))
+        val source = listOf("before", item, "after").iterator().asSequence()
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("values", source)
+        context.track("first", null)
+        repeat(3) { assertFailsWith<CompletionException> { context.publish().join() } }
+        item[0] = "small"
+        context.publish().join()
+        assertEquals(listOf("""["before",["small"],"after"]"""), seen.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun interruptedOneShotSourceSurvivesIntermediateFlushWithoutIt() {
+        val item = mutableListOf("x".repeat(11 * 1024 * 1024))
+        val source = listOf("before", item, "after").iterator().asSequence()
+        val values = mutableMapOf<String, Any>("items" to source)
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value/items").toString()) }
+        context.setAttribute("values", values)
+        context.track("first", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        values.clear()
+        context.publish().join()
+        item[0] = "small"
+        values["items"] = source
+        context.track("second", null)
+        context.publish().join()
+        assertEquals(listOf("", """["before",["small"],"after"]"""), seen.toList())
+        assertEquals(0, context.pendingCount)
     }
 
     @Test

@@ -492,7 +492,7 @@ class Context private constructor(
         )
         val values = achievement.properties
         val queued = if (batchSerializer != null && values != null) {
-            GoalAchievement(goalName, achievement.achievedAt, values.mapValues { batchSerializer.replayable(it.value) })
+            GoalAchievement(goalName, achievement.achievedAt, values.mapValues { batchSerializer.replayableGoal(it.value) })
         } else achievement
         val lock = lifecycleLock_.readLock()
         lock.lock()
@@ -991,6 +991,7 @@ class Context private constructor(
             var accepted = false
             val batches = PublishBatches(event, deferred, eventHandler, checkNotNull(publishExecutor)) {
                 accepted = true
+                batchSerializer?.releaseGoals(it)
                 notifications?.add(it)
             }
             return batches.publish().whenComplete { _, error ->
@@ -1035,16 +1036,26 @@ class Context private constructor(
                     value.forEach { (key, item) -> result[key] = copy(item) }
                 }
                 is Collection<*> -> {
-                    val result = if (value is Set<*>) linkedSetOf<Any?>() else arrayListOf<Any?>()
+                    val result = when (value) {
+                        is Set<*> -> linkedSetOf<Any?>()
+                        is java.util.LinkedList<*> -> java.util.LinkedList<Any?>()
+                        else -> arrayListOf<Any?>()
+                    }
                     copies[value] = result
                     value.mapTo(result) { copy(it) }
                 }
-                is Array<*> -> value.clone().also { result ->
+                is Array<*> -> {
+                    var result = java.lang.reflect.Array.newInstance(value.javaClass.componentType, value.size) as Array<*>
                     copies[value] = result
                     for (i in value.indices) {
                         val item = copy(value[i])
-                        if (value.javaClass.componentType.isInstance(item)) java.lang.reflect.Array.set(result, i, item)
+                        if (item != null && !result.javaClass.componentType.isInstance(item)) {
+                            result = Array<Any?>(value.size) { if (it < i) result[it] else null }
+                            copies[value] = result
+                        }
+                        java.lang.reflect.Array.set(result, i, item)
                     }
+                    result
                 }
                 is java.util.Date -> value.clone()
                 is java.util.Calendar -> value.clone()

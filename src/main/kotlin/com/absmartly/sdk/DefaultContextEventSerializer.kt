@@ -1,5 +1,6 @@
 package com.absmartly.sdk
 
+import com.fasterxml.jackson.annotation.ObjectIdGenerator
 import com.fasterxml.jackson.core.JsonGenerator
 import com.fasterxml.jackson.core.JsonToken
 import com.fasterxml.jackson.databind.BeanDescription
@@ -8,11 +9,15 @@ import com.fasterxml.jackson.databind.JavaType
 import com.fasterxml.jackson.databind.JsonSerializer
 import com.fasterxml.jackson.databind.SerializationConfig
 import com.fasterxml.jackson.databind.SerializerProvider
+import com.fasterxml.jackson.databind.cfg.CacheProvider
 import com.fasterxml.jackson.databind.jsontype.TypeSerializer
 import com.fasterxml.jackson.databind.module.SimpleModule
+import com.fasterxml.jackson.databind.ser.BeanPropertyWriter
 import com.fasterxml.jackson.databind.ser.BeanSerializerFactory
 import com.fasterxml.jackson.databind.ser.BeanSerializerModifier
 import com.fasterxml.jackson.databind.ser.ContextualSerializer
+import com.fasterxml.jackson.databind.ser.DefaultSerializerProvider
+import com.fasterxml.jackson.databind.ser.SerializerFactory
 import com.fasterxml.jackson.databind.ser.impl.IteratorSerializer
 import com.fasterxml.jackson.databind.ser.std.AsArraySerializerBase
 import com.fasterxml.jackson.databind.ser.std.IterableSerializer
@@ -25,6 +30,13 @@ class DefaultContextEventSerializer : ContextEventSerializer {
     private val writer = jacksonObjectMapper().registerModule(
         SimpleModule().addSerializer(ReplayValue::class.java, ReplaySerializer()).setSerializerModifier(
             object : BeanSerializerModifier() {
+                override fun changeProperties(
+                    config: SerializationConfig, beanDesc: BeanDescription, properties: MutableList<BeanPropertyWriter>
+                ): MutableList<BeanPropertyWriter> {
+                    properties.replaceAll { if (it.javaClass == BeanPropertyWriter::class.java) ReplayField(it) else it }
+                    return properties
+                }
+
                 override fun modifySerializer(config: SerializationConfig, beanDesc: BeanDescription, serializer: JsonSerializer<*>): JsonSerializer<*> =
                     ReplaySequenceSerializer.wrap(serializer)
             }
@@ -40,9 +52,81 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 return serializer
             }
         }
+        setSerializerProvider(PublishProvider())
     }.writerFor(PublishEvent::class.java)
 
-    private class LimitedOutput(private val limit: Int) : ByteArrayOutputStream() {
+    private class PublishProvider : DefaultSerializerProvider {
+        constructor() : super()
+        private constructor(source: PublishProvider, config: SerializationConfig, factory: SerializerFactory) : super(source, config, factory)
+        private constructor(source: PublishProvider, caches: CacheProvider) : super(source, caches)
+
+        override fun createInstance(config: SerializationConfig, factory: SerializerFactory) = PublishProvider(this, config, factory)
+        override fun withCaches(caches: CacheProvider) = PublishProvider(this, caches)
+
+        override fun findObjectId(value: Any, generator: ObjectIdGenerator<*>) =
+            super.findObjectId(value, generator).also {
+                (getAttribute(ReplayValue::class.java) as? ReplayValue)?.let { it.objectIds++ }
+            }
+    }
+
+    private class ReplayField(property: BeanPropertyWriter) : BeanPropertyWriter(property) {
+        override fun serializeAsField(bean: Any, gen: JsonGenerator, provider: SerializerProvider) {
+            val wrapper = provider.getAttribute(ReplayValue::class.java) as? ReplayValue
+            val output = gen.outputTarget as? LimitedOutput
+            if (wrapper == null || !wrapper.goal || output == null) {
+                return super.serializeAsField(bean, gen, provider)
+            }
+            wrapper.fields?.get(ReplayKey(bean))?.get(this)?.let { json ->
+                if (json.isNotEmpty()) {
+                    gen.writeFieldName(serializedName)
+                    gen.writeRawValue(json)
+                }
+                return
+            }
+            val ids = wrapper.objectIds
+            val children = output.fields.size
+            val start = output.size() + gen.outputBuffered
+            val comma = if (gen.outputContext.entryCount == 0) 0 else 1
+            super.serializeAsField(bean, gen, provider)
+            if (ids == wrapper.objectIds) {
+                val end = output.size() + gen.outputBuffered
+                val value = if (end == start) end else start + comma + serializedName.asQuotedUTF8().size + 3
+                if (children < output.fields.size) output.fields.subList(children, output.fields.size).clear()
+                output.fields.add(FieldRange(bean, this, value, end))
+            }
+        }
+    }
+
+    private class FieldRange(val bean: Any, val writer: ReplayField, val start: Int, val end: Int)
+
+    private class LimitedOutput(private var limit: Int) : ByteArrayOutputStream() {
+        val fields = mutableListOf<FieldRange>()
+
+        fun measure(gen: JsonGenerator, wrapper: ReplayValue, write: () -> kotlin.Unit) {
+            val original = limit
+            val start = count + gen.outputBuffered + 1
+            if (start > limit) throw PublishSizeLimit()
+            limit = start + MAX_PUBLISH_BYTES
+            try {
+                write()
+                gen.flush()
+                if (wrapper.objectIds == 0) {
+                    wrapper.retain(String(buf, start, count - start, Charsets.UTF_8))
+                } else {
+                    val saved = wrapper.fields ?: mutableMapOf()
+                    for (field in fields) {
+                        saved.getOrPut(ReplayKey(field.bean)) { mutableMapOf() }[field.writer] =
+                            String(buf, field.start, field.end - field.start, Charsets.UTF_8)
+                    }
+                    wrapper.fields = saved
+                }
+            } finally {
+                fields.clear()
+                limit = original
+            }
+            if (count > limit) throw PublishSizeLimit()
+        }
+
         override fun write(bytes: ByteArray, off: Int, len: Int) {
             if (len > limit - count) throw PublishSizeLimit()
             super.write(bytes, off, len)
@@ -63,14 +147,20 @@ class DefaultContextEventSerializer : ContextEventSerializer {
     private class Records {
         val opened = mutableMapOf<ReplayKey, History>()
         val histories = mutableMapOf<ReplayKey, History>()
+        var interrupted = emptyMap<History, Iterator<*>>()
 
         fun history(source: Iterator<*>) = histories.getOrPut(ReplayKey(source)) { History() }
     }
 
     private class ReplayValue(
         val value: Any,
-        private val records: Records = Records()
+        private val records: Records = Records(),
+        val goal: Boolean = false
     ) {
+        private var encoded: String? = null
+        var objectIds = 0
+        var fields: MutableMap<ReplayKey, MutableMap<ReplayField, String>>? = null
+        private var lazySource = false
         private val sources = mutableMapOf<ReplayKey, Iterator<*>>()
         var oversized = false
 
@@ -84,18 +174,42 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 create()
             } catch (consumed: IllegalStateException) {
                 val history = records.opened[key] ?: throw consumed
-                history.reopen().also { records.histories[ReplayKey(it)] = history }
+                val replay = records.interrupted[history] ?: history.reopen()
+                records.histories[ReplayKey(replay)] = history
+                replay
             }
             val history = records.history(opened)
-            records.opened.put(key, history)?.unfinished = null
-            if (!history.complete && history.failure == null) history.unfinished = opened
+            records.opened[key] = history
             sources[key] = opened
             return opened
         }
 
         fun cursor(source: Iterator<*>): Iterator<*> = records.history(source).cursor(source)
 
+        fun retain(json: String) {
+            lazySource = records.histories.isNotEmpty()
+            release()
+            encoded = json
+        }
+
+        fun reject() {
+            oversized = true
+            if (!lazySource) encoded = null
+            fields = null
+        }
+
+        fun release() {
+            encoded = null
+            fields = null
+            sources.clear()
+            records.histories.clear()
+            records.opened.clear()
+            records.interrupted = emptyMap()
+        }
+
         fun write(gen: JsonGenerator, provider: SerializerProvider, property: BeanProperty?) = synchronized(records) {
+            encoded?.let { return@synchronized gen.writeRawValue(it) }
+            fields?.keys?.removeIf { it.get() == null }
             sources.keys.removeIf { it.get() == null }
             records.histories.keys.removeIf { it.get() == null }
             records.opened.keys.removeIf { it.get() == null }
@@ -107,9 +221,19 @@ class DefaultContextEventSerializer : ContextEventSerializer {
             val parent = provider.getAttribute(key)
             provider.setAttribute(key, this)
             try {
-                provider.findValueSerializer(value.javaClass, property).serialize(value, gen, provider)
+                val serializer = provider.findValueSerializer(value.javaClass, property)
+                val output = gen.outputTarget as? LimitedOutput
+                if (goal && output != null) {
+                    output.measure(gen, this) { serializer.serialize(value, gen, provider) }
+                } else {
+                    serializer.serialize(value, gen, provider)
+                }
             } finally {
                 provider.setAttribute(key, parent)
+                if (sources.isNotEmpty() || records.interrupted.isNotEmpty()) {
+                    val interrupted = sources.values.filter { !records.history(it).complete }.associateBy(records::history)
+                    records.interrupted = interrupted.ifEmpty { records.interrupted.filterKeys { !it.complete && it.failure == null } }
+                }
             }
         }
     }
@@ -121,11 +245,10 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         var complete = false
             private set
 
-        var unfinished: Iterator<*>? = null
-
         fun reopen(): Iterator<*> {
             failure?.let { throw it }
-            return unfinished ?: items.iterator()
+            check(complete)
+            return items.iterator()
         }
 
         fun cursor(source: Iterator<*>): Iterator<Any?> = iterator {
@@ -136,13 +259,11 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                     if (complete) break
                     try {
                         if (!source.hasNext()) {
-                            unfinished = null
                             complete = true
                             break
                         }
                         items.add(source.next())
                     } catch (error: Exception) {
-                        unfinished = null
                         failure = error
                         throw error
                     }
@@ -214,14 +335,22 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         }
     }
 
-    internal fun replayable(value: Any?): Any? = when (value) {
+    internal fun replayable(value: Any?): Any? = replayable(value, false)
+
+    internal fun replayableGoal(value: Any?): Any? = replayable(value, true)
+
+    private fun replayable(value: Any?, goal: Boolean): Any? = when (value) {
         null, is String, is Boolean, is Int, is Long, is Double, is Float, is Byte, is Short -> value
-        else -> ReplayValue(value)
+        else -> ReplayValue(value, goal = goal)
     }
 
     internal fun nextFlush(attribute: Attribute): Attribute {
         val wrapper = attribute.value as? ReplayValue ?: return attribute
         return Attribute(attribute.name, wrapper.nextFlush(), attribute.setAt)
+    }
+
+    internal fun releaseGoals(batch: PublishEvent) {
+        batch.goals?.forEach { goal -> goal.properties?.values?.forEach { (it as? ReplayValue)?.release() } }
     }
 
     internal fun notificationValue(value: Any?): Any? = if (value is ReplayValue) value.value else value
@@ -241,7 +370,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         writeBatch(event, limit).toByteArray()
     } catch (error: PublishSizeLimit) {
         if (limit == MAX_PUBLISH_BYTES) {
-            event.goals?.singleOrNull()?.properties?.values?.forEach { (it as? ReplayValue)?.oversized = true }
+            event.goals?.singleOrNull()?.properties?.values?.forEach { (it as? ReplayValue)?.reject() }
         }
         throw error
     }
