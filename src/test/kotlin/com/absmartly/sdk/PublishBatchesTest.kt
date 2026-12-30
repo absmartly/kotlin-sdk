@@ -94,17 +94,11 @@ class PublishBatchesTest {
         }
     }
 
-    @Test
-    fun cancellationPreservesFailedCustomPublisherSnapshot() {
-        val sent = CompletableFuture<Void>()
-        val counts = mutableListOf<Int>()
+    private fun withPublisher(send: (PublishEvent) -> CompletableFuture<Void>): Context {
         val publisher = object : ContextPublisher {
-            override fun publish(context: Context, event: PublishEvent): CompletableFuture<Void> {
-                counts.add(event.goals.orEmpty().size)
-                return if (counts.size == 1) sent else CompletableFuture.completedFuture(null)
-            }
+            override fun publish(context: Context, event: PublishEvent) = send(event)
         }
-        val ctx = Context.create(
+        return Context.create(
             config = ContextConfig.create().setUnit("user", "1").setPublishDelay(-1),
             dataFuture = CompletableFuture.completedFuture(ContextData()),
             dataProvider = null,
@@ -112,6 +106,64 @@ class PublishBatchesTest {
             eventLogger = null,
             scheduler = null
         )
+    }
+
+    @Test
+    fun synchronousPublisherFailureRestoresTheSnapshot() {
+        var calls = 0
+        val ctx = withPublisher {
+            if (++calls == 1) throw IllegalStateException("offline")
+            CompletableFuture.completedFuture(null)
+        }
+        ctx.track("goal", null)
+        val error = assertFailsWith<CompletionException> { ctx.publish().join() }
+        assertEquals("offline", error.cause?.message)
+        assertEquals(1, ctx.pendingCount)
+        ctx.close()
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun closeCanRetryFromFailedPublishContinuation() {
+        val sent = CompletableFuture<Void>()
+        var calls = 0
+        val ctx = withPublisher { if (++calls == 1) sent else CompletableFuture.completedFuture(null) }
+        ctx.track("goal", null)
+        val closed = ctx.publish().handle { _, _ -> ctx.close() }
+        sent.completeExceptionally(IllegalStateException("offline"))
+        closed.join()
+        assertTrue(ctx.isClosed)
+        assertEquals(2, calls)
+        assertEquals(0, ctx.pendingCount)
+    }
+
+    @Test
+    fun closeReportsEarlierFailureWhenEventsRemainPending() {
+        val sent = CompletableFuture<Void>()
+        var calls = 0
+        val ctx = withPublisher {
+            if (++calls == 1) sent else {
+                sent.completeExceptionally(IllegalStateException("offline"))
+                CompletableFuture.completedFuture(null)
+            }
+        }
+        ctx.track("first", null)
+        ctx.publish()
+        ctx.track("new", null)
+        assertFailsWith<IllegalStateException> { ctx.close() }
+        assertEquals(1, ctx.pendingCount)
+        ctx.close()
+        assertTrue(ctx.isClosed)
+    }
+
+    @Test
+    fun cancellationPreservesFailedCustomPublisherSnapshot() {
+        val sent = CompletableFuture<Void>()
+        val counts = mutableListOf<Int>()
+        val ctx = withPublisher {
+            counts.add(it.goals.orEmpty().size)
+            if (counts.size == 1) sent else CompletableFuture.completedFuture(null)
+        }
         repeat(9001) { ctx.track("goal", null) }
         assertTrue(ctx.publish().cancel(false))
         ctx.track("fresh", null)
@@ -224,8 +276,13 @@ class PublishBatchesTest {
         for (pair in listOf(true, false)) {
             val limit = (if (pair) 9 else 10) * 1024 * 1024
             send(0, pair)
-            send(limit - sizes.last(), pair)
+            val padding = limit - sizes.last()
+            send(padding, pair)
             assertEquals(limit, sizes.last())
+            if (pair) {
+                send(padding + 1, pair)
+                assertEquals(listOf(listOf("x"), listOf("y")), requests.takeLast(2))
+            }
         }
     }
 
@@ -244,6 +301,21 @@ class PublishBatchesTest {
         respond = { 200 }
         context.close()
         assertEquals(listOf("bad exposure", "bad goal"), requests.last())
+    }
+
+    @Test
+    fun retriesRecoveredGoalsBehindRejectedExposures() {
+        respond = { 413 }
+        context.track("recovering", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        context.getTreatment("blocked1")
+        context.getTreatment("blocked2")
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(3, context.pendingCount)
+        respond = { if (requests.last() == listOf("recovering")) 200 else 413 }
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(2, context.pendingCount)
+        assertEquals(listOf(listOf("recovering")), delivered.toList())
     }
 
     @Test

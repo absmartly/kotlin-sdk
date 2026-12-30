@@ -528,7 +528,7 @@ class Context private constructor(
                 try {
                     f.join()
                 } catch (e: Exception) {
-                    if (failure == null) failure = e
+                    if (failure == null && pendingCount_.get() != 0) failure = e
                 }
             }
             if (failure != null) {
@@ -896,7 +896,7 @@ class Context private constructor(
             flushInternal().whenComplete { _, ex ->
                 if (ex != null) placeholder.completeExceptionally(ex) else placeholder.complete(null)
             }
-            return placeholder.copy()
+            return placeholder.thenApply { it }
         } catch (e: Throwable) {
             placeholder.completeExceptionally(e)
             throw e
@@ -984,7 +984,7 @@ class Context private constructor(
             if (eventHandler == null) CompletableFuture.completedFuture(null)
             else checkNotNull(eventHandler.publish(this, event))
         } catch (error: Exception) {
-            CompletableFuture.failedFuture<Void>(error)
+            CompletableFuture<Void>().also { it.completeExceptionally(error) }
         }
         return future.whenComplete { _, error ->
             if (error != null) restore(exposureList, goalList, error)

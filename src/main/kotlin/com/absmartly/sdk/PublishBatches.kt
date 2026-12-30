@@ -21,10 +21,11 @@ internal class PublishBatches(
 ) {
     private var exposures = snapshot.exposures.orEmpty()
     private var goals = snapshot.goals.orEmpty()
-    private val total get() = exposures.size + goals.size
+    private val remaining get() = exposures.size - exposureOffset + goals.size - goalOffset
     private val maxCount = (9000 / snapshot.units.orEmpty().size.coerceAtLeast(1)).coerceAtLeast(1)
     private var remoteLimit = maxCount
-    private var offset = 0
+    private var exposureOffset = 0
+    private var goalOffset = 0
     private var retrying = false
     private var consecutiveRejections = 0
     private var firstFailure: Throwable? = null
@@ -34,8 +35,8 @@ internal class PublishBatches(
     private val rejectedGoals = mutableListOf<GoalAchievement>()
     private val result = CompletableFuture<Void>()
 
-    private fun remainingExposures() = exposures.drop(offset)
-    private fun remainingGoals() = goals.drop((offset - exposures.size).coerceAtLeast(0))
+    private fun remainingExposures() = exposures.drop(exposureOffset)
+    private fun remainingGoals() = goals.drop(goalOffset)
     fun pendingExposures() = if (retrying) emptyList() else remainingExposures()
     fun pendingGoals() = if (retrying) emptyList() else remainingGoals()
 
@@ -50,13 +51,14 @@ internal class PublishBatches(
     }
 
     private fun next(requested: Int) {
-        if (offset == total && !retrying && deferred.size != 0) {
+        if (remaining == 0 && !retrying && deferred.size != 0) {
             exposures = deferred.exposures
             goals = deferred.goals
-            offset = 0
+            exposureOffset = 0
+            goalOffset = 0
             retrying = true
         }
-        if (offset == total) {
+        if (remaining == 0) {
             val failure = firstFailure
             if (failure == null) result.complete(null) else result.completeExceptionally(failure)
             return
@@ -67,26 +69,29 @@ internal class PublishBatches(
                 return
             }
         }
-        val width = minOf(requested, remoteLimit, total - offset)
-        val end = offset + width
+        val width = minOf(requested, remoteLimit, remaining)
+        val tryGoal = retrying && consecutiveRejections != 0 && goalOffset != goals.size
+        val exposureCount = if (tryGoal) 0 else minOf(width, exposures.size - exposureOffset)
+        val goalCount = width - exposureCount
         val batch = PublishEvent(
             hashed = snapshot.hashed,
             publishedAt = snapshot.publishedAt,
             units = snapshot.units,
             attributes = snapshot.attributes,
-            exposures = if (offset < exposures.size) exposures.subList(offset, minOf(end, exposures.size)).toList() else null,
-            goals = if (end > exposures.size) goals.subList(maxOf(0, offset - exposures.size), end - exposures.size).toList() else null
+            exposures = if (exposureCount > 0) exposures.subList(exposureOffset, exposureOffset + exposureCount).toList() else null,
+            goals = if (goalCount > 0) goals.subList(goalOffset, goalOffset + goalCount).toList() else null
         )
         try {
             publisher.publishBatch(batch, width == 1).handleAsync { _, error ->
                 if (error == null) {
-                    offset = end
+                    exposureOffset += exposureCount
+                    goalOffset += goalCount
                     delivered(batch)
                     if (consecutiveRejections > 0) remoteLimit = maxCount
                     consecutiveRejections = 0
                     next(width * 2)
                 } else {
-                    failed(width, if (error is CompletionException) error.cause ?: error else error)
+                    failed(width, exposureCount, if (error is CompletionException) error.cause ?: error else error)
                 }
             }.exceptionally {
                 result.completeExceptionally(it)
@@ -97,7 +102,7 @@ internal class PublishBatches(
         }
     }
 
-    private fun failed(width: Int, error: Throwable) {
+    private fun failed(width: Int, exposureCount: Int, error: Throwable) {
         val remote = error is PublishRejected
         if (remote) remoteFailure = error
         if (!remote && error !is PublishSizeLimit) {
@@ -107,9 +112,8 @@ internal class PublishBatches(
             next(width / 2)
         } else {
             if (firstFailure == null) firstFailure = error
-            if (offset < exposures.size) rejectedExposures.add(exposures[offset])
-            else rejectedGoals.add(goals[offset - exposures.size])
-            offset++
+            if (exposureCount == 1) rejectedExposures.add(exposures[exposureOffset++])
+            else rejectedGoals.add(goals[goalOffset++])
             if (remote && ++consecutiveRejections >= 2) result.completeExceptionally(firstFailure!!)
             else next(1)
         }
