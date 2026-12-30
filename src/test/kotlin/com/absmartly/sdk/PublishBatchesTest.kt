@@ -909,6 +909,31 @@ class PublishBatchesTest {
         assertEquals(0, context.pendingCount)
     }
 
+    private class MappedItems(private val reads: AtomicInteger) {
+        private val iterator = listOf(1, 2).iterator()
+        val items: Sequence<Int>
+            get() {
+                reads.incrementAndGet()
+                return iterator.asSequence().map { it }
+            }
+    }
+
+    @Test
+    fun hardRejectionsReuseCompletedSequenceGetterWhenSiblingIsCorrected() {
+        val reads = AtomicInteger()
+        val mutable = mutableListOf("x".repeat(6 * 1024 * 1024))
+        val data = mapOf("bean" to MappedItems(reads), "mutable" to mutable)
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/goals/0/properties/data").toString()) }
+        context.track("first", mapOf("data" to data, "text" to "z".repeat(5 * 1024 * 1024)))
+        repeat(3) { assertFailsWith<CompletionException> { context.publish().join() } }
+        mutable[0] = "small"
+        context.publish().join()
+        assertEquals(listOf("""{"bean":{"items":[1,2]},"mutable":["small"]}"""), seen.toList())
+        assertEquals(1, reads.get())
+        assertEquals(0, context.pendingCount)
+    }
+
     @Test
     fun interruptedOneShotSourceResumesAfterRepeatedHardRejections() {
         val item = mutableListOf("x".repeat(11 * 1024 * 1024))

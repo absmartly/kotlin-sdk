@@ -79,6 +79,9 @@ class DefaultContextEventSerializer : ContextEventSerializer {
     }
 
     private class ReplayField(property: BeanPropertyWriter) : BeanPropertyWriter(property) {
+        val lazySource = type.isTypeOrSubTypeOf(Sequence::class.java) || type.isTypeOrSubTypeOf(Iterator::class.java) ||
+            type.rawClass == Iterable::class.java
+
         override fun serializeAsField(bean: Any, gen: JsonGenerator, provider: SerializerProvider) {
             val wrapper = provider.getAttribute(ReplayValue::class.java) as? ReplayValue
             val output = gen.outputTarget as? LimitedOutput
@@ -101,7 +104,13 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 val end = output.size() + gen.outputBuffered
                 val value = if (end == start) end else start + comma + serializedName.asQuotedUTF8().size + 3
                 if (children < output.fields.size) output.fields.subList(children, output.fields.size).clear()
-                output.fields.add(FieldRange(bean, this, value, end))
+                val field = FieldRange(bean, this, value, end)
+                if (lazySource && end > value) {
+                    gen.flush()
+                    output.remember(wrapper, field)
+                } else {
+                    output.fields.add(field)
+                }
             }
         }
     }
@@ -110,6 +119,12 @@ class DefaultContextEventSerializer : ContextEventSerializer {
 
     private class LimitedOutput(private var limit: Int) : ByteArrayOutputStream() {
         val fields = mutableListOf<FieldRange>()
+
+        fun remember(wrapper: ReplayValue, field: FieldRange) {
+            val saved = wrapper.fields ?: mutableMapOf<ReplayKey, MutableMap<ReplayField, String>>().also { wrapper.fields = it }
+            saved.getOrPut(ReplayKey(field.bean)) { mutableMapOf() }[field.writer] =
+                String(buf, field.start, field.end - field.start, Charsets.UTF_8)
+        }
 
         fun measure(gen: JsonGenerator, wrapper: ReplayValue, write: () -> kotlin.Unit) {
             val original = limit
@@ -122,12 +137,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 if (wrapper.objectIds == 0) {
                     wrapper.encoded = String(buf, start, count - start, Charsets.UTF_8)
                 } else {
-                    val saved = wrapper.fields ?: mutableMapOf()
-                    for (field in fields) {
-                        saved.getOrPut(ReplayKey(field.bean)) { mutableMapOf() }[field.writer] =
-                            String(buf, field.start, field.end - field.start, Charsets.UTF_8)
-                    }
-                    wrapper.fields = saved
+                    for (field in fields) remember(wrapper, field)
                 }
             } finally {
                 fields.clear()
@@ -197,7 +207,11 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         fun reject() {
             oversized = true
             encoded = null
-            fields = null
+            fields?.values?.forEach { properties -> properties.keys.removeIf { !it.lazySource } }
+            sources.replaceAll { _, iterator ->
+                val history = records.history(iterator)
+                if (history.complete) history.reopen().also { records.histories[ReplayKey(it)] = history } else iterator
+            }
         }
 
         fun release() {
