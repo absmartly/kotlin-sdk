@@ -15,6 +15,7 @@ class PublishBatchesTest {
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
     private val mapper = ObjectMapper()
     private val requests = CopyOnWriteArrayList<List<String>>()
+    private val fields = CopyOnWriteArrayList<Set<String>>()
     private val sizes = CopyOnWriteArrayList<Int>()
     @Volatile private var respond: (Int) -> Int = { 200 }
     private val sdk = ABsmartly.builder()
@@ -30,6 +31,7 @@ class PublishBatchesTest {
             val bytes = exchange.requestBody.readBytes()
             val json = mapper.readTree(bytes)
             sizes.add(bytes.size)
+            fields.add(json.fieldNames().asSequence().toSet())
             requests.add(listOf("exposures", "goals").flatMap { key -> json.path(key).map { it["name"].asText() } })
             val status = if (bytes.size > 10 * 1024 * 1024) 413 else respond(requests.size)
             val body = if (status == 413) "<html>too large</html>" else "{}"
@@ -70,6 +72,7 @@ class PublishBatchesTest {
         assertEquals(listOf(4500, 1), requests.map { it.size })
         assertEquals("exposure", requests.first().first())
         assertEquals(listOf("g4499"), requests.last())
+        assertEquals(setOf("hashed", "publishedAt", "units", "goals"), fields.last())
     }
 
     @Test
@@ -149,5 +152,21 @@ class PublishBatchesTest {
         }
         context.publish().join()
         assertEquals((1..12).map { "event-$it" }.sorted(), accepted.sorted())
+    }
+
+    @Test
+    fun acceptsExactWireLimitsIncludingEscapedAttributes() {
+        context.setAttribute("quote", "界\"")
+        fun send(padding: Int, pair: Boolean) {
+            context.track("x", mapOf("text" to "z".repeat(padding)))
+            if (pair) context.track("y", null)
+            context.publish().join()
+        }
+        for (pair in listOf(true, false)) {
+            val limit = (if (pair) 9 else 10) * 1024 * 1024
+            send(0, pair)
+            send(limit - sizes.last(), pair)
+            assertEquals(limit, sizes.last())
+        }
     }
 }
