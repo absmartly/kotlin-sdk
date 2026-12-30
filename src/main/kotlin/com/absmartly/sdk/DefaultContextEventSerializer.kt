@@ -4,13 +4,16 @@ import com.fasterxml.jackson.annotation.ObjectIdGenerator
 import com.fasterxml.jackson.core.JsonGenerator
 import com.fasterxml.jackson.core.JsonToken
 import com.fasterxml.jackson.core.StreamReadConstraints
+import com.fasterxml.jackson.core.io.SerializedString
 import com.fasterxml.jackson.databind.BeanDescription
 import com.fasterxml.jackson.databind.BeanProperty
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.JavaType
+import com.fasterxml.jackson.databind.JsonMappingException
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.JsonSerializer
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.PropertyName
 import com.fasterxml.jackson.databind.SerializationConfig
 import com.fasterxml.jackson.databind.SerializerProvider
 import com.fasterxml.jackson.databind.cfg.CacheProvider
@@ -20,6 +23,7 @@ import com.fasterxml.jackson.databind.introspect.AnnotatedClass
 import com.fasterxml.jackson.databind.introspect.AnnotatedMember
 import com.fasterxml.jackson.databind.introspect.AnnotationMap
 import com.fasterxml.jackson.databind.introspect.BasicClassIntrospector
+import com.fasterxml.jackson.databind.introspect.BeanPropertyDefinition
 import com.fasterxml.jackson.databind.introspect.ObjectIdInfo
 import com.fasterxml.jackson.databind.introspect.POJOPropertiesCollector
 import com.fasterxml.jackson.databind.jsontype.TypeSerializer
@@ -29,12 +33,17 @@ import com.fasterxml.jackson.databind.ser.BeanSerializerFactory
 import com.fasterxml.jackson.databind.ser.BeanSerializerModifier
 import com.fasterxml.jackson.databind.ser.ContextualSerializer
 import com.fasterxml.jackson.databind.ser.DefaultSerializerProvider
+import com.fasterxml.jackson.databind.ser.PropertyBuilder
 import com.fasterxml.jackson.databind.ser.SerializerFactory
 import com.fasterxml.jackson.databind.ser.impl.IteratorSerializer
 import com.fasterxml.jackson.databind.ser.impl.PropertyBasedObjectIdGenerator
+import com.fasterxml.jackson.databind.ser.impl.UnwrappingBeanPropertyWriter
 import com.fasterxml.jackson.databind.ser.std.AsArraySerializerBase
 import com.fasterxml.jackson.databind.ser.std.IterableSerializer
+import com.fasterxml.jackson.databind.ser.std.JsonValueSerializer
 import com.fasterxml.jackson.databind.ser.std.StdDelegatingSerializer
+import com.fasterxml.jackson.databind.util.NameTransformer
+import com.fasterxml.jackson.databind.util.SimpleBeanPropertyDefinition
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
@@ -49,7 +58,14 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 override fun changeProperties(
                     config: SerializationConfig, beanDesc: BeanDescription, properties: MutableList<BeanPropertyWriter>
                 ): MutableList<BeanPropertyWriter> {
-                    properties.replaceAll { if (it.javaClass == BeanPropertyWriter::class.java) ReplayField(it) else it }
+                    properties.replaceAll { property ->
+                        when (property.javaClass) {
+                            BeanPropertyWriter::class.java -> ReplayField(property)
+                            UnwrappingBeanPropertyWriter::class.java ->
+                                ReplayUnwrapped(property, config.annotationIntrospector.findUnwrappingNameTransformer(property.member))
+                            else -> property
+                        }
+                    }
                     return properties
                 }
 
@@ -59,8 +75,18 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         )
     ).apply {
         serializerFactory = object : BeanSerializerFactory((serializerFactory as BeanSerializerFactory).factoryConfig) {
+            override fun _constructWriter(
+                provider: SerializerProvider, definition: BeanPropertyDefinition, builder: PropertyBuilder,
+                staticTyping: Boolean, accessor: AnnotatedMember
+            ): BeanPropertyWriter {
+                if (accessor !is ValueAccessor) return super._constructWriter(provider, definition, builder, staticTyping, accessor)
+                val property = SimpleBeanPropertyDefinition.construct(provider.config, accessor.original, definition.fullName)
+                return super._constructWriter(provider, property, builder, staticTyping, accessor.original)
+            }
+
             override fun createSerializer(provider: SerializerProvider, type: JavaType): JsonSerializer<Any> {
                 val serializer = super.createSerializer(provider, type)
+                if (serializer is JsonValueSerializer) return ReplayJsonValue(serializer)
                 if (type.isTypeOrSubTypeOf(Sequence::class.java) && serializer is StdDelegatingSerializer &&
                     serializer.delegatee is ReplaySequenceSerializer<*>) {
                     return SequenceSerializer(serializer)
@@ -80,26 +106,26 @@ class DefaultContextEventSerializer : ContextEventSerializer {
     }.writerFor(PublishEvent::class.java)
 
     private class ValueAccessor(
-        private val accessor: AnnotatedMember, private val active: ThreadLocal<ReplayValue>
-    ) : AnnotatedMember(accessor) {
+        val original: AnnotatedMember, private val active: ThreadLocal<ReplayValue>
+    ) : AnnotatedMember(original) {
         override fun getValue(bean: Any): Any? {
-            val wrapper = active.get() ?: return accessor.getValue(bean)
-            return wrapper.saved(ReplayKey(bean) to member) { accessor.getValue(bean) }.get()
+            val wrapper = active.get() ?: return original.getValue(bean)
+            return wrapper.saved(ReplayKey(bean) to this) { original.getValue(bean) }.get()
         }
 
         override fun withAnnotations(annotations: AnnotationMap) =
-            ValueAccessor(accessor.withAnnotations(annotations) as AnnotatedMember, active)
-        override fun getDeclaringClass() = accessor.declaringClass
-        override fun getMember() = accessor.member
-        override fun getAnnotated() = accessor.annotated
+            ValueAccessor(original.withAnnotations(annotations) as AnnotatedMember, active)
+        override fun getDeclaringClass() = original.declaringClass
+        override fun getMember() = original.member
+        override fun getAnnotated() = original.annotated
         override fun getModifiers() = member.modifiers
-        override fun getName() = accessor.name
-        override fun getType() = accessor.type
-        override fun getRawType() = accessor.rawType
-        override fun setValue(bean: Any, value: Any?) = accessor.setValue(bean, value)
-        override fun equals(other: Any?) = other is ValueAccessor && accessor == other.accessor
-        override fun hashCode() = accessor.hashCode()
-        override fun toString() = accessor.toString()
+        override fun getName() = original.name
+        override fun getType() = original.type
+        override fun getRawType() = original.rawType
+        override fun setValue(bean: Any, value: Any?) = original.setValue(bean, value)
+        override fun equals(other: Any?) = other is ValueAccessor && original == other.original
+        override fun hashCode() = original.hashCode()
+        override fun toString() = original.toString()
     }
 
     private class PublishProvider : DefaultSerializerProvider {
@@ -123,7 +149,35 @@ class DefaultContextEventSerializer : ContextEventSerializer {
             }
     }
 
+    private class ReplayUnwrapped(property: BeanPropertyWriter, transformer: NameTransformer) :
+        UnwrappingBeanPropertyWriter(property, transformer) {
+        override fun _new(transformer: NameTransformer, name: SerializedString) =
+            ReplayUnwrapped(super._new(transformer, name), transformer)
+
+        override fun serializeAsField(bean: Any, gen: JsonGenerator, provider: SerializerProvider) {
+            val wrapper = provider.getAttribute(ReplayValue::class.java) as? ReplayValue
+                ?: return super.serializeAsField(bean, gen, provider)
+            val key = ReplayKey(bean) to member
+            val saved = wrapper.saved(key) { get(bean) }
+            if (saved.get() === bean) return super.serializeAsField(bean, gen, provider)
+            val writer = object : UnwrappingBeanPropertyWriter(this, _nameTransformer) {
+                init {
+                    _accessorMethod = Supplier::class.java.getMethod("get")
+                    _field = null
+                }
+            }
+            try {
+                writer.serializeAsField(saved, gen, provider)
+            } catch (error: Exception) {
+                if (generateSequence<Throwable>(error) { it.cause }.none { it is PublishSizeLimit }) wrapper.savedValues.remove(key)
+                throw error
+            }
+        }
+    }
+
     private class ReplayField(property: BeanPropertyWriter) : BeanPropertyWriter(property) {
+        override fun _new(name: PropertyName) = ReplayField(super._new(name))
+
         val lazySource = type.isTypeOrSubTypeOf(Sequence::class.java) || type.isTypeOrSubTypeOf(Iterator::class.java) ||
             type.rawClass == Iterable::class.java
 
@@ -138,9 +192,10 @@ class DefaultContextEventSerializer : ContextEventSerializer {
             bean: Any, gen: JsonGenerator, provider: SerializerProvider, wrapper: ReplayValue, element: Boolean = false
         ) {
             if (!lazySource && wrapper.goal && !element) return super.serializeAsField(bean, gen, provider)
-            val key = ReplayKey(bean) to this
+            val identity = ReplayKey(bean)
+            val key = identity to member
             val previous = wrapper.pendingField
-            if (lazySource) wrapper.pendingField = key
+            if (lazySource) wrapper.pendingField = identity to this
             try {
                 val saved = wrapper.saved(key) { get(bean) }
                 val writer = SavedField(this)
@@ -284,20 +339,24 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         var objectIds = 0
         var fields: MutableMap<ReplayKey, MutableMap<ReplayField, String>>? = null
         private val sources = mutableMapOf<ReplayKey, Iterator<*>>()
-        val savedValues = mutableMapOf<Pair<ReplayKey, Any>, Supplier<Any?>>()
-        private var visited: MutableSet<Pair<ReplayKey, Any>>? = null
+        val savedValues = mutableMapOf<Pair<ReplayKey, AnnotatedMember>, Supplier<Any?>>()
+        private var visited: MutableSet<Pair<ReplayKey, AnnotatedMember>>? = null
         var pendingField: Pair<ReplayKey, ReplayField>? = null
         private val reads = mutableMapOf<History, Read>()
         private var oversized = false
 
         fun nextFlush() = ReplayValue(value, records)
 
-        fun saved(key: Pair<ReplayKey, Any>, read: () -> Any?): Supplier<Any?> {
+        fun saved(key: Pair<ReplayKey, AnnotatedMember>, read: () -> Any?): Supplier<Any?> {
             visited?.add(key)
             return savedValues.getOrPut(key) {
                 val value = read()
                 Supplier { value }
             }
+        }
+
+        fun forget(bean: Any) {
+            savedValues.keys.removeIf { it.first.get() === bean && it.second is ValueAccessor }
         }
 
         fun source(value: Any, create: () -> Iterator<*>): Iterator<*> {
@@ -384,10 +443,8 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 }
             } catch (error: Exception) {
                 if (generateSequence<Throwable>(error) { it.cause }.none { it is PublishSizeLimit }) {
-                    savedValues.values.removeIf { saved ->
-                        val source = saved.get() ?: return@removeIf false
-                        val identity = ReplayKey(source)
-                        records.histories[identity]?.failure != null || records.opened[identity]?.failure != null
+                    if (error is JsonMappingException) error.path.forEach { reference ->
+                        reference.from?.let(::forget)
                     }
                     retireUnused(complete = false)
                 }
@@ -438,6 +495,30 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 yield(items[index++])
             }
         }
+    }
+
+    private class ReplayJsonValue(private val delegate: JsonValueSerializer) : JsonSerializer<Any>(), ContextualSerializer {
+        override fun createContextual(provider: SerializerProvider, property: BeanProperty?) =
+            ReplayJsonValue(delegate.createContextual(provider, property) as JsonValueSerializer)
+
+        override fun isEmpty(provider: SerializerProvider, value: Any) = delegate.isEmpty(provider, value)
+
+        private inline fun write(value: Any, provider: SerializerProvider, encode: () -> kotlin.Unit) {
+            try {
+                encode()
+            } catch (error: Exception) {
+                if (generateSequence<Throwable>(error) { it.cause }.none { it is PublishSizeLimit }) {
+                    (provider.getAttribute(ReplayValue::class.java) as? ReplayValue)?.forget(value)
+                }
+                throw error
+            }
+        }
+
+        override fun serialize(value: Any, gen: JsonGenerator, provider: SerializerProvider) =
+            write(value, provider) { delegate.serialize(value, gen, provider) }
+
+        override fun serializeWithType(value: Any, gen: JsonGenerator, provider: SerializerProvider, type: TypeSerializer) =
+            write(value, provider) { delegate.serializeWithType(value, gen, provider, type) }
     }
 
     private class ReplaySerializer(

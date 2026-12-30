@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonAnyGetter
 import com.fasterxml.jackson.annotation.JsonIdentityInfo
 import com.fasterxml.jackson.annotation.JsonInclude
 import com.fasterxml.jackson.annotation.JsonTypeInfo
+import com.fasterxml.jackson.annotation.JsonUnwrapped
 import com.fasterxml.jackson.annotation.JsonValue
 import com.fasterxml.jackson.annotation.ObjectIdGenerators
 import com.fasterxml.jackson.databind.JsonNode
@@ -1168,6 +1169,116 @@ class PublishBatchesTest {
         context.publish().join()
         assertEquals(listOf("[1,2]"), seen.toList())
         assertEquals(0, context.pendingCount)
+    }
+
+    private class JsonValueRows(private val source: JsonValueSource) {
+        @get:JsonValue
+        val rows: List<Any> get() = listOf(source.items)
+    }
+
+    private class JsonAnyRows(private val source: JsonValueSource) {
+        @JsonAnyGetter
+        fun rows(): Map<String, Any> = mapOf("rows" to source.items)
+    }
+
+    private class JsonValueSnapshot(private val available: Boolean) {
+        val items: List<Int> get() {
+            check(available)
+            return listOf(1, 2)
+        }
+    }
+
+    private class JsonValueBean(private val source: JsonValueSource) {
+        @get:JsonValue
+        val row: JsonValueSnapshot get() = JsonValueSnapshot(source.available)
+    }
+
+    private class JsonValueUnsupported(private val source: JsonValueSource) {
+        @get:JsonValue
+        val row: Any get() = if (source.available) listOf(1, 2) else Any()
+    }
+
+    @Test
+    fun jsonValueFailureRetriesOnlyTheAffectedGetter() {
+        val reads = AtomicInteger()
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/goals/0/properties/data").toString()) }
+        val source = JsonValueSource()
+        context.track("first", mapOf("data" to listOf(JsonValueItems(reads), JsonValueRows(source))))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertTrue(requests.isEmpty())
+        source.available = true
+        context.track("later", null)
+        context.publish().join()
+        assertEquals(listOf("[[1,2],[[1,2]]]"), seen.toList())
+        assertEquals(1, reads.get())
+        assertEquals(listOf(listOf("first", "later")), delivered.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun jsonValueRecoveryAfterAnyGetterIteratorFailure() {
+        val source = JsonValueSource()
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("values", listOf(JsonValueMap(), JsonAnyRows(source)))
+        context.track("first", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertTrue(requests.isEmpty())
+        source.available = true
+        context.publish().join()
+        assertEquals(listOf("""[{"items":[1,2]},{"rows":[1,2]}]"""), seen.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun jsonValueRecoveryAfterWritingReturnedObjectFails() {
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/goals/0/properties/data").toString()) }
+        val source = JsonValueSource()
+        for (bean in listOf(JsonValueBean(source), JsonValueUnsupported(source), JsonAnyRows(source))) {
+            source.available = false
+            context.track("goal", mapOf("data" to bean))
+            assertFailsWith<CompletionException> { context.publish().join() }
+            assertEquals(1, context.pendingCount)
+            source.available = true
+            context.publish().join()
+            assertEquals(0, context.pendingCount)
+        }
+        assertEquals(listOf("""{"items":[1,2]}""", "[1,2]", """{"rows":[1,2]}"""), seen.toList())
+    }
+
+    private class JsonValueFlat(val items: List<Int>)
+
+    private class JsonValueUnwrapped(private val reads: AtomicInteger) {
+        private val input = listOf(1, 2).iterator()
+
+        @get:JsonUnwrapped(prefix = "outer_")
+        val flat: JsonValueFlat get() {
+            reads.incrementAndGet()
+            return JsonValueFlat(input.asSequence().toList())
+        }
+
+        @get:JsonUnwrapped(prefix = "inner_")
+        val more = object {
+            private val other = listOf(3, 4).iterator()
+            val nested: List<Int> get() = other.asSequence().toList()
+        }
+    }
+
+    @Test
+    fun jsonValuePreservesUnwrappedGetterAndItsRenamedProperties() {
+        val seen = CopyOnWriteArrayList<String>()
+        val reads = AtomicInteger()
+        inspect = {
+            seen.add(it.at("/attributes/0/value/outer_items").toString())
+            seen.add(it.at("/attributes/0/value/inner_nested").toString())
+        }
+        context.setAttribute("values", JsonValueUnwrapped(reads))
+        context.track("first", null)
+        context.publish().join()
+        assertEquals(listOf("[1,2]", "[3,4]"), seen.toList())
+        assertEquals(1, reads.get())
     }
 
     private class FailingJsonValue {
