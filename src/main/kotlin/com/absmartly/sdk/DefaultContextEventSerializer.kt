@@ -163,7 +163,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         override fun equals(other: Any?) = this === other || other is ReplayKey && get()?.let { it === other.get() } == true
     }
 
-    private class Read(val position: String, val iterator: Iterator<*>)
+    private class Read(val index: Int, val iterator: Iterator<*>)
 
     private class Records {
         val opened = mutableMapOf<ReplayKey, History>()
@@ -171,6 +171,19 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         val interrupted = mutableMapOf<History, Read>()
 
         fun history(source: Iterator<*>) = histories.getOrPut(ReplayKey(source)) { History() }
+
+        fun finish(reads: Map<History, Read>) {
+            if (interrupted.isNotEmpty()) {
+                val covered = if (reads.keys.any { it.incomplete }) reads.size else 0
+                val live = opened.values.toSet()
+                interrupted.entries.removeIf { (history, read) ->
+                    read.index < covered || history !in live || !history.incomplete
+                }
+            }
+            for ((history, read) in reads) {
+                if (history.incomplete) interrupted[history] = read
+            }
+        }
     }
 
     private class ReplayValue(
@@ -187,12 +200,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
 
         fun nextFlush() = ReplayValue(value, records)
 
-        fun position(gen: JsonGenerator?): String? {
-            val context = gen?.outputContext ?: return null
-            return if (context.inArray()) "${context.parent.pathAsPointer()}/${context.entryCount}" else context.pathAsPointer().toString()
-        }
-
-        fun source(value: Any, position: String?, create: () -> Iterator<*>): Iterator<*> {
+        fun source(value: Any, create: () -> Iterator<*>): Iterator<*> {
             val key = ReplayKey(value)
             val cached = sources[key]
             val opened = cached ?: try {
@@ -208,7 +216,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 records.opened[key] = history
                 sources[key] = opened
             }
-            if (position != null) reads[history] = Read(position, opened)
+            reads.getOrPut(history) { Read(reads.size, opened) }
             return opened
         }
 
@@ -256,16 +264,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 }
             } finally {
                 provider.setAttribute(key, parent)
-                if (records.interrupted.isNotEmpty()) {
-                    val visited = reads.values.mapTo(mutableSetOf()) { it.position }
-                    val live = records.opened.values.toSet()
-                    records.interrupted.entries.removeIf { (history, read) ->
-                        read.position in visited || history !in live || history.complete || history.failure != null
-                    }
-                }
-                for ((history, read) in reads) {
-                    if (!history.complete && history.failure == null) records.interrupted[history] = read
-                }
+                records.finish(reads)
                 reads.clear()
                 sources.values.removeIf { records.history(it).failure != null }
             }
@@ -278,6 +277,8 @@ class DefaultContextEventSerializer : ContextEventSerializer {
             private set
         var complete = false
             private set
+
+        val incomplete get() = !complete && failure == null
 
         fun reopen(): Iterator<*> {
             failure?.let { throw it }
@@ -316,35 +317,33 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         override fun createContextual(provider: SerializerProvider, property: BeanProperty?) =
             SequenceSerializer(delegate.createContextual(provider, property) as StdDelegatingSerializer)
 
-        private fun replay(value: Any, provider: SerializerProvider, gen: JsonGenerator? = null): Any {
+        private fun replay(value: Any, provider: SerializerProvider): Any {
             val wrapper = provider.getAttribute(ReplayValue::class.java) as? ReplayValue ?: return value
             val sequence = value as Sequence<*>
-            val position = wrapper.position(gen)
-            return Sequence { wrapper.source(sequence, position, sequence::iterator) }
+            return Sequence { wrapper.source(sequence, sequence::iterator) }
         }
 
         override fun isEmpty(provider: SerializerProvider, value: Any) = delegate.isEmpty(provider, replay(value, provider))
 
         override fun serialize(value: Any, gen: JsonGenerator, provider: SerializerProvider) =
-            delegate.serialize(replay(value, provider, gen), gen, provider)
+            delegate.serialize(replay(value, provider), gen, provider)
 
         override fun serializeWithType(value: Any, gen: JsonGenerator, provider: SerializerProvider, type: TypeSerializer) =
-            delegate.serializeWithType(replay(value, provider, gen), gen, provider, type)
+            delegate.serializeWithType(replay(value, provider), gen, provider, type)
     }
 
     private class ReplaySequenceSerializer<T : Any>(
         private val delegate: AsArraySerializerBase<T>,
         private val contents: (T, JsonGenerator, SerializerProvider) -> kotlin.Unit,
-        private val replay: (ReplayValue, T, JsonGenerator?) -> T
+        private val replay: (ReplayValue, T) -> T
     ) : JsonSerializer<T>(), ContextualSerializer {
         companion object {
             fun wrap(serializer: JsonSerializer<*>): JsonSerializer<*> = when (serializer) {
-                is IteratorSerializer -> ReplaySequenceSerializer(serializer, serializer::serializeContents) { wrapper, value, _ ->
+                is IteratorSerializer -> ReplaySequenceSerializer(serializer, serializer::serializeContents) { wrapper, value ->
                     wrapper.cursor(value)
                 }
-                is IterableSerializer -> ReplaySequenceSerializer(serializer, serializer::serializeContents) { wrapper, value, gen ->
-                    val position = wrapper.position(gen)
-                    Iterable { wrapper.cursor(wrapper.source(value, position, value::iterator)) }
+                is IterableSerializer -> ReplaySequenceSerializer(serializer, serializer::serializeContents) { wrapper, value ->
+                    Iterable { wrapper.cursor(wrapper.source(value, value::iterator)) }
                 }
                 else -> serializer
             }
@@ -353,21 +352,20 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         override fun createContextual(provider: SerializerProvider, property: BeanProperty?) =
             wrap(delegate.createContextual(provider, property))
 
-        private fun cursor(value: T, provider: SerializerProvider, gen: JsonGenerator? = null): T {
+        private fun cursor(value: T, provider: SerializerProvider): T {
             val wrapper = provider.getAttribute(ReplayValue::class.java) as? ReplayValue ?: return value
-            return replay(wrapper, value, gen)
+            return replay(wrapper, value)
         }
 
         override fun isEmpty(provider: SerializerProvider, value: T) = delegate.isEmpty(provider, cursor(value, provider))
 
         override fun serialize(value: T, gen: JsonGenerator, provider: SerializerProvider) =
-            delegate.serialize(cursor(value, provider, gen), gen, provider)
+            delegate.serialize(cursor(value, provider), gen, provider)
 
         override fun serializeWithType(value: T, gen: JsonGenerator, provider: SerializerProvider, type: TypeSerializer) {
-            val replayed = cursor(value, provider, gen)
             val id = type.writeTypePrefix(gen, type.typeId(value, JsonToken.START_ARRAY))
             gen.assignCurrentValue(value)
-            contents(replayed, gen, provider)
+            contents(cursor(value, provider), gen, provider)
             type.writeTypeSuffix(gen, id)
         }
     }

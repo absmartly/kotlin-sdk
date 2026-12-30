@@ -990,22 +990,46 @@ class PublishBatchesTest {
     }
 
     @Test
+    fun interruptedOneShotSourceSurvivesEarlierInsertionAndSizeFailure() {
+        val large = "x".repeat(11 * 1024 * 1024)
+        val item = mutableListOf(large)
+        val values = mutableListOf<Any>(listOf("before", item, "after").iterator().asSequence())
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("values", values)
+        context.track("first", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        item[0] = "small"
+        values.add(0, Iterable { listOf("earlier").iterator() })
+        values.add(1, large)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        values[1] = "corrected"
+        context.publish().join()
+        assertEquals(listOf("""[["earlier"],"corrected",["before",["small"],"after"]]"""), seen.toList())
+        assertEquals(listOf(listOf("first")), requests.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
     fun interruptedOneShotSourceSurvivesIntermediateFlushWithoutIt() {
         val item = mutableListOf("x".repeat(11 * 1024 * 1024))
         val source = listOf("before", item, "after").iterator().asSequence()
         val values = mutableMapOf<String, Any>("items" to source)
         val seen = CopyOnWriteArrayList<String>()
-        inspect = { seen.add(it.at("/attributes/0/value/items").toString()) }
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
         context.setAttribute("values", values)
         context.track("first", null)
         assertFailsWith<CompletionException> { context.publish().join() }
-        values.clear()
+        values.remove("items")
+        values["other"] = sequenceOf("ok")
         context.publish().join()
         item[0] = "small"
+        values.remove("other")
         values["items"] = source
         context.track("second", null)
         context.publish().join()
-        assertEquals(listOf("", """["before",["small"],"after"]"""), seen.toList())
+        assertEquals(listOf("""{"other":["ok"]}""", """{"items":["before",["small"],"after"]}"""), seen.toList())
         assertEquals(0, context.pendingCount)
     }
 
