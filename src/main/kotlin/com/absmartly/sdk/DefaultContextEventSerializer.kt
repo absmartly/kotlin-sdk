@@ -14,7 +14,14 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.SerializationConfig
 import com.fasterxml.jackson.databind.SerializerProvider
 import com.fasterxml.jackson.databind.cfg.CacheProvider
+import com.fasterxml.jackson.databind.cfg.MapperConfig
+import com.fasterxml.jackson.databind.introspect.AccessorNamingStrategy
+import com.fasterxml.jackson.databind.introspect.AnnotatedClass
+import com.fasterxml.jackson.databind.introspect.AnnotatedMember
+import com.fasterxml.jackson.databind.introspect.AnnotationMap
+import com.fasterxml.jackson.databind.introspect.BasicClassIntrospector
 import com.fasterxml.jackson.databind.introspect.ObjectIdInfo
+import com.fasterxml.jackson.databind.introspect.POJOPropertiesCollector
 import com.fasterxml.jackson.databind.jsontype.TypeSerializer
 import com.fasterxml.jackson.databind.module.SimpleModule
 import com.fasterxml.jackson.databind.ser.BeanPropertyWriter
@@ -35,8 +42,9 @@ import java.util.IdentityHashMap
 import java.util.function.Supplier
 
 class DefaultContextEventSerializer : ContextEventSerializer {
+    private val activeValue = ThreadLocal<ReplayValue>()
     private val writer = jacksonObjectMapper().registerModule(
-        SimpleModule().addSerializer(ReplayValue::class.java, ReplaySerializer()).setSerializerModifier(
+        SimpleModule().addSerializer(ReplayValue::class.java, ReplaySerializer(activeValue)).setSerializerModifier(
             object : BeanSerializerModifier() {
                 override fun changeProperties(
                     config: SerializationConfig, beanDesc: BeanDescription, properties: MutableList<BeanPropertyWriter>
@@ -60,8 +68,39 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 return serializer
             }
         }
+        setConfig(serializationConfig.with(object : BasicClassIntrospector() {
+            override fun constructPropertyCollector(
+                config: MapperConfig<*>, owner: AnnotatedClass, type: JavaType, serialize: Boolean, naming: AccessorNamingStrategy
+            ) = object : POJOPropertiesCollector(config, serialize, type, owner, naming) {
+                override fun getJsonValueAccessor() = super.getJsonValueAccessor()?.let { ValueAccessor(it, activeValue) }
+                override fun getAnyGetterMethod() = super.getAnyGetterMethod()?.let { ValueAccessor(it, activeValue) }
+            }
+        }))
         setSerializerProvider(PublishProvider())
     }.writerFor(PublishEvent::class.java)
+
+    private class ValueAccessor(
+        private val accessor: AnnotatedMember, private val active: ThreadLocal<ReplayValue>
+    ) : AnnotatedMember(accessor) {
+        override fun getValue(bean: Any): Any? {
+            val wrapper = active.get() ?: return accessor.getValue(bean)
+            return wrapper.saved(ReplayKey(bean) to member) { accessor.getValue(bean) }.get()
+        }
+
+        override fun withAnnotations(annotations: AnnotationMap) =
+            ValueAccessor(accessor.withAnnotations(annotations) as AnnotatedMember, active)
+        override fun getDeclaringClass() = accessor.declaringClass
+        override fun getMember() = accessor.member
+        override fun getAnnotated() = accessor.annotated
+        override fun getModifiers() = member.modifiers
+        override fun getName() = accessor.name
+        override fun getType() = accessor.type
+        override fun getRawType() = accessor.rawType
+        override fun setValue(bean: Any, value: Any?) = accessor.setValue(bean, value)
+        override fun equals(other: Any?) = other is ValueAccessor && accessor == other.accessor
+        override fun hashCode() = accessor.hashCode()
+        override fun toString() = accessor.toString()
+    }
 
     private class PublishProvider : DefaultSerializerProvider {
         constructor() : super()
@@ -103,11 +142,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
             val previous = wrapper.pendingField
             if (lazySource) wrapper.pendingField = key
             try {
-                wrapper.visited?.add(key)
-                val saved = wrapper.savedValues.getOrPut(key) {
-                    val value = get(bean)
-                    Supplier { value }
-                }
+                val saved = wrapper.saved(key) { get(bean) }
                 val writer = SavedField(this)
                 if (element) writer.serializeAsElement(saved, gen, provider) else writer.serializeAsField(saved, gen, provider)
             } catch (error: Exception) {
@@ -249,13 +284,21 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         var objectIds = 0
         var fields: MutableMap<ReplayKey, MutableMap<ReplayField, String>>? = null
         private val sources = mutableMapOf<ReplayKey, Iterator<*>>()
-        val savedValues = mutableMapOf<Pair<ReplayKey, ReplayField>, Supplier<Any?>>()
-        var visited: MutableSet<Pair<ReplayKey, ReplayField>>? = null
+        val savedValues = mutableMapOf<Pair<ReplayKey, Any>, Supplier<Any?>>()
+        private var visited: MutableSet<Pair<ReplayKey, Any>>? = null
         var pendingField: Pair<ReplayKey, ReplayField>? = null
         private val reads = mutableMapOf<History, Read>()
         private var oversized = false
 
         fun nextFlush() = ReplayValue(value, records)
+
+        fun saved(key: Pair<ReplayKey, Any>, read: () -> Any?): Supplier<Any?> {
+            visited?.add(key)
+            return savedValues.getOrPut(key) {
+                val value = read()
+                Supplier { value }
+            }
+        }
 
         fun source(value: Any, create: () -> Iterator<*>): Iterator<*> {
             val key = ReplayKey(value)
@@ -341,6 +384,11 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 }
             } catch (error: Exception) {
                 if (generateSequence<Throwable>(error) { it.cause }.none { it is PublishSizeLimit }) {
+                    savedValues.values.removeIf { saved ->
+                        val source = saved.get() ?: return@removeIf false
+                        val identity = ReplayKey(source)
+                        records.histories[identity]?.failure != null || records.opened[identity]?.failure != null
+                    }
                     retireUnused(complete = false)
                 }
                 throw error
@@ -392,9 +440,20 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         }
     }
 
-    private class ReplaySerializer(private val property: BeanProperty? = null) : JsonSerializer<ReplayValue>(), ContextualSerializer {
-        override fun createContextual(provider: SerializerProvider, property: BeanProperty?) = ReplaySerializer(property)
-        override fun serialize(wrapper: ReplayValue, gen: JsonGenerator, provider: SerializerProvider) = wrapper.write(gen, provider, property)
+    private class ReplaySerializer(
+        private val active: ThreadLocal<ReplayValue>, private val property: BeanProperty? = null
+    ) : JsonSerializer<ReplayValue>(), ContextualSerializer {
+        override fun createContextual(provider: SerializerProvider, property: BeanProperty?) = ReplaySerializer(active, property)
+
+        override fun serialize(wrapper: ReplayValue, gen: JsonGenerator, provider: SerializerProvider) {
+            val previous = active.get()
+            active.set(wrapper)
+            try {
+                wrapper.write(gen, provider, property)
+            } finally {
+                if (previous == null) active.remove() else active.set(previous)
+            }
+        }
     }
 
     private class SequenceSerializer(private val delegate: StdDelegatingSerializer) : JsonSerializer<Any>(), ContextualSerializer {
@@ -560,9 +619,27 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         }
         if (snapshot == null || snapshot === original || snapshot is Number || snapshot is Boolean) return snapshot
         val previous = this[original]
-        if (java.util.Objects.deepEquals(previous, snapshot)) return previous
+        if (sameSnapshot(previous, snapshot)) return previous
         this[original] = snapshot
         return snapshot
+    }
+
+    private fun sameSnapshot(previous: Any?, current: Any?): Boolean {
+        if (previous === current) return true
+        if (previous == null || current == null || previous.javaClass != current.javaClass) return false
+        return when {
+            previous is Map<*, *> && current is Map<*, *> ->
+                previous.size == current.size && previous.all { (key, item) ->
+                    current.containsKey(key) && sameSnapshot(item, current[key])
+                }
+            previous is Collection<*> && current is Collection<*> -> {
+                val items = current.iterator()
+                previous.size == current.size && previous.all { sameSnapshot(it, items.next()) }
+            }
+            previous is Array<*> && current is Array<*> ->
+                previous.size == current.size && previous.indices.all { sameSnapshot(previous[it], current[it]) }
+            else -> java.util.Objects.deepEquals(previous, current)
+        }
     }
 
     internal fun checkEnvelope(event: PublishEvent) {

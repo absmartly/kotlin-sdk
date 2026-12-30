@@ -1,8 +1,10 @@
 package com.absmartly.sdk
 
+import com.fasterxml.jackson.annotation.JsonAnyGetter
 import com.fasterxml.jackson.annotation.JsonIdentityInfo
 import com.fasterxml.jackson.annotation.JsonInclude
 import com.fasterxml.jackson.annotation.JsonTypeInfo
+import com.fasterxml.jackson.annotation.JsonValue
 import com.fasterxml.jackson.annotation.ObjectIdGenerators
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
@@ -1093,6 +1095,231 @@ class PublishBatchesTest {
         context.publish().join()
         assertEquals(listOf("[1,2]", "[3,4]", "[1,2]"), seen.toList())
         assertEquals(0, context.pendingCount)
+    }
+
+    private class JsonValueItems(private val reads: AtomicInteger) {
+        private val input = listOf(1, 2).iterator()
+
+        @get:JsonValue
+        val items: List<Int> get() {
+            reads.incrementAndGet()
+            return input.asSequence().toList()
+        }
+    }
+
+    @Test
+    fun jsonValueGetterKeepsFirstReadOnFirstPut() {
+        val reads = AtomicInteger()
+        val seen = CopyOnWriteArrayList<String>()
+        val confirmed = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        onPublish = { confirmed.add(mapper.writeValueAsString(it.attributes!!.single().value)) }
+        context.setAttribute("values", JsonValueItems(reads))
+        context.track("first", null)
+        context.publish().join()
+        assertEquals(listOf("[1,2]"), seen.toList())
+        assertEquals(seen.toList(), confirmed.toList())
+        assertEquals(1, reads.get())
+        assertEquals(0, context.pendingCount)
+    }
+
+    private class JsonValueMap {
+        private val input = listOf(1, 2).iterator()
+
+        @get:JsonAnyGetter
+        val entries: Map<String, Any> get() = mapOf("items" to input.asSequence().toList())
+    }
+
+    @Test
+    fun jsonValueKeepsFirstReadFromAnyGetter() {
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value/items").toString()) }
+        context.setAttribute("values", JsonValueMap())
+        context.track("first", null)
+        context.publish().join()
+        assertEquals(listOf("[1,2]"), seen.toList())
+    }
+
+    private class JsonValueSource {
+        var available = false
+
+        @get:JsonValue
+        val items: Iterator<Int> get() = object : Iterator<Int> {
+            private var index = 0
+            override fun hasNext() = index < 2
+            override fun next(): Int {
+                check(index == 0 || available)
+                return ++index
+            }
+        }
+    }
+
+    @Test
+    fun jsonValueReopensFailedIteratorWithoutSendingAPrefix() {
+        val value = JsonValueSource()
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("values", value)
+        context.track("first", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        assertTrue(requests.isEmpty())
+        value.available = true
+        context.publish().join()
+        assertEquals(listOf("[1,2]"), seen.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    private class FailingJsonValue {
+        var available = false
+
+        @get:JsonValue
+        val items: List<Int> get() {
+            check(available)
+            return listOf(1, 2)
+        }
+    }
+
+    @Test
+    fun jsonValueReadFailureKeepsTheGoalPendingUntilRecovery() {
+        val value = FailingJsonValue()
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("values", value)
+        context.track("first", null)
+        val error = assertFailsWith<CompletionException> { context.publish().join() }
+        assertTrue(error.cause is IllegalStateException)
+        assertEquals(1, context.pendingCount)
+        assertTrue(requests.isEmpty())
+        assertTrue(delivered.isEmpty())
+        value.available = true
+        context.publish().join()
+        assertEquals(listOf("[1,2]"), seen.toList())
+        assertEquals(listOf(listOf("first")), delivered.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.WRAPPER_OBJECT)
+    private class TypedJsonValue {
+        private val input = listOf(1, 2).iterator()
+
+        @get:JsonValue
+        @get:com.fasterxml.jackson.databind.annotation.JsonSerialize(using = com.fasterxml.jackson.databind.ser.std.ToStringSerializer::class)
+        val items: List<Int> get() = input.asSequence().toList()
+    }
+
+    private class TypedHolder(val wrapped: TypedJsonValue)
+
+    @Test
+    fun jsonValueKeepsAnnotatedSerializerAndTypeId() {
+        val expected = mapper.readTree(mapper.writeValueAsBytes(TypedHolder(TypedJsonValue())))
+        val seen = CopyOnWriteArrayList<JsonNode>()
+        inspect = { seen.add(it.at("/attributes/0/value")) }
+        context.setAttribute("values", TypedHolder(TypedJsonValue()))
+        context.track("first", null)
+        context.publish().join()
+        assertEquals(listOf(expected), seen.toList())
+        assertEquals("[1, 2]", seen.single()["wrapped"].elements().next().asText())
+    }
+
+    private class JsonValueReferences(item: Identified) {
+        private val input = listOf(item, item).iterator()
+
+        @get:JsonValue
+        val items: List<Identified> get() = input.asSequence().toList()
+    }
+
+    @Test
+    fun jsonValueRebuildsNestedIdentityThroughSplitAndRetry() {
+        val item = Identified("x")
+        val seen = CopyOnWriteArrayList<String>()
+        val confirmed = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value/items").toString()) }
+        onPublish = {
+            val value = it.attributes!!.single().value as Map<*, *>
+            confirmed.add(mapper.writeValueAsString(value["items"]))
+        }
+        respond = { if (it == 1) 413 else if (it == 3) 500 else 200 }
+        context.setAttribute("data", mapOf("items" to JsonValueReferences(item)))
+        context.track("first", mapOf("item" to item))
+        context.track("second", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        context.publish().join()
+        val definition = """[{"id":1,"name":"x"},1]"""
+        assertEquals(listOf("[1,1]", "[1,1]", definition, definition), seen.toList())
+        assertEquals(listOf("[1,1]", definition), confirmed.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun orderedSetNotificationsFollowBothGoalsOfAnAcceptedRetry() {
+        val items = linkedSetOf(1, 2)
+        val nested = mapOf("list" to listOf(items))
+        val seen = CopyOnWriteArrayList<String>()
+        val confirmed = CopyOnWriteArrayList<String>()
+        inspect = { json ->
+            json["goals"].forEach {
+                seen.add(it.at("/properties/items").toString())
+                seen.add(it.at("/properties/nested/list/0").toString())
+            }
+        }
+        onPublish = { event ->
+            event.goals!!.forEach {
+                val values = it.properties!!
+                val direct = values["items"] as MutableSet<*>
+                val wrapped = ((values["nested"] as Map<*, *>)["list"] as List<*>).single()
+                confirmed.add(mapper.writeValueAsString(direct))
+                confirmed.add(mapper.writeValueAsString(wrapped))
+            }
+            (event.goals!!.first().properties!!["items"] as MutableSet<*>).clear()
+        }
+        respond = { if (it == 1) 401 else 200 }
+        context.track("first", mapOf("items" to items, "nested" to nested))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        items.remove(1)
+        items.add(1)
+        context.track("second", mapOf("items" to items, "nested" to nested))
+        context.publish().join()
+        assertEquals(listOf("[1,2]", "[1,2]", "[2,1]", "[2,1]"), seen.drop(2))
+        assertEquals(seen.drop(2), confirmed.toList())
+        assertEquals(listOf(2, 1), items.toList())
+        assertEquals(listOf(listOf("first", "second")), delivered.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun orderedSetNotificationsFollowNestedAttributesAcrossBatches() {
+        val items = linkedSetOf(1, 2)
+        val seen = CopyOnWriteArrayList<String>()
+        val confirmed = CopyOnWriteArrayList<String>()
+        inspect = {
+            seen.add(it.at("/attributes/0/value/0/items").toString())
+            seen.add(it.at("/attributes/1/value").toString())
+        }
+        respond = {
+            if (it == 2) {
+                items.remove(1)
+                items.add(1)
+            }
+            if (it == 1) 413 else 200
+        }
+        onPublish = {
+            val nested = (it.attributes!![0].value as Array<*>).single() as Map<*, *>
+            val copy = nested["items"] as MutableSet<*>
+            confirmed.add(mapper.writeValueAsString(copy))
+            confirmed.add(mapper.writeValueAsString(it.attributes!![1].value))
+            copy.clear()
+        }
+        context.setAttribute("data", arrayOf(mapOf("items" to items)))
+        context.setAttribute("direct", items)
+        context.track("first", null)
+        context.track("second", null)
+        context.publish().join()
+        assertEquals(listOf("[1,2]", "[1,2]", "[2,1]", "[2,1]"), seen.drop(2))
+        assertEquals(seen.drop(2), confirmed.toList())
+        assertEquals(listOf(2, 1), items.toList())
+        assertEquals(listOf(listOf("first"), listOf("second")), delivered.toList())
     }
 
     @Test
