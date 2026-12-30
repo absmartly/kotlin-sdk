@@ -4,7 +4,10 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.sun.net.httpserver.HttpServer
+import org.junit.jupiter.api.parallel.ResourceLock
+import org.junit.jupiter.api.parallel.Resources
 import java.io.ByteArrayOutputStream
+import java.io.OutputStream
 import java.io.PrintStream
 import java.math.BigDecimal
 import java.net.InetSocketAddress
@@ -91,12 +94,15 @@ class PublishBatchesTest {
     }
 
     @Test
+    @ResourceLock(Resources.SYSTEM_ERR)
     fun replaysOneShotPropertiesAfterLocalSplit() {
         val values = CopyOnWriteArrayList<String>()
         inspect = { json -> values.add(json.at("/goals/0/properties/items").toString()) }
-        context.track("first", mapOf("items" to listOf(1, 2).iterator()))
-        context.track("large", mapOf("text" to "z".repeat(9 * 1024 * 1024)))
-        val diagnostic = captureErrors { context.publish().join() }
+        val diagnostic = captureErrors { ctx ->
+            ctx.track("first", mapOf("items" to listOf(1, 2).iterator()))
+            ctx.track("large", mapOf("text" to "z".repeat(9 * 1024 * 1024)))
+            ctx.publish().join()
+        }
         assertEquals(listOf(listOf("first"), listOf("large")), requests.toList())
         assertEquals("[1,2]", values.first())
         assertEquals("", diagnostic)
@@ -214,78 +220,105 @@ class PublishBatchesTest {
     }
 
     @Test
+    @ResourceLock(Resources.SYSTEM_ERR)
     fun impossibleSharedEnvelopeStopsBeforeScanningGoals() {
         val reads = AtomicInteger()
         val oversized = "x".repeat(10 * 1024 * 1024)
-        context.setAttribute("huge", object {
+        val metadata = object {
             val value: String get() {
                 reads.incrementAndGet()
                 return oversized
             }
-        })
+        }
         val goalReads = AtomicInteger()
         val property = object {
             val value: Int get() = goalReads.incrementAndGet()
         }
-        repeat(16) { context.track("g$it", mapOf("obj" to property)) }
-        val diagnostic = captureErrors {
-            assertFailsWith<CompletionException> { context.publish().join() }
+        val diagnostic = captureErrors { ctx ->
+            ctx.setAttribute("huge", metadata)
+            repeat(16) { ctx.track("g$it", mapOf("obj" to property)) }
+            val error = assertFailsWith<CompletionException> { ctx.publish().join() }
+            assertEquals("Publish metadata exceeds the collector body limit", error.cause!!.message)
+            assertEquals(16, ctx.pendingCount)
         }
-        assertEquals("ABSmartly: Failed to serialize publish event", diagnostic.trim())
+        assertEquals(failureDiagnostic, diagnostic)
         assertTrue(reads.get() in 1..2, "metadata serialized ${reads.get()} times")
         assertEquals(0, goalReads.get())
         assertTrue(requests.isEmpty())
-        assertEquals(16, context.pendingCount)
     }
 
-    private fun captureErrors(block: () -> kotlin.Unit): String {
+    private val failureDiagnostic = "ABSmartly: Failed to serialize publish event" + System.lineSeparator()
+
+    private fun captureErrors(automatic: Boolean = false, block: (Context) -> kotlin.Unit): String {
+        val executor = Executors.newSingleThreadExecutor()
         val previous = System.err
         val output = ByteArrayOutputStream()
+        val observed = CountDownLatch(1)
+        val timerStopped = CountDownLatch(1)
         try {
-            System.setErr(PrintStream(output))
-            block()
+            val worker = executor.submit<Thread> { Thread.currentThread() }.get(5, TimeUnit.SECONDS)
+            val errors = object : OutputStream() {
+                override fun write(b: Int) {
+                    if (Thread.currentThread() === worker) {
+                        output.write(b)
+                        if (automatic && b == '\n'.code) {
+                            observed.countDown()
+                            check(timerStopped.await(5, TimeUnit.SECONDS))
+                        }
+                    } else previous.write(b)
+                }
+            }
+            val config = ClientConfig.create().setEndpoint("http://127.0.0.1:${server.address.port}")
+                .setAPIKey("test").setApplication("app").setEnvironment("test").setExecutor(executor)
+            ABsmartly.create(ABSmartlyConfig.create().setClient(Client.create(config))).use { publishing ->
+                val delay = if (automatic) 25L else -1L
+                val ctx = publishing.createContextWith(ContextConfig.create().setUnit("user", "1").setPublishDelay(delay), ContextData())
+                System.setErr(PrintStream(errors))
+                block(ctx)
+                if (automatic) assertTrue(observed.await(5, TimeUnit.SECONDS))
+            }
+            timerStopped.countDown()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
         } finally {
+            timerStopped.countDown()
             System.setErr(previous)
+            executor.shutdownNow()
         }
         return output.toString("UTF-8")
     }
 
     @Test
+    @ResourceLock(Resources.SYSTEM_ERR)
     fun serializationFailureKeepsTheOriginalExceptionAndSafeDiagnostic() {
-        context.track("private-goal", mapOf("private-key" to Any()))
-        val diagnostic = captureErrors {
-            val error = assertFailsWith<CompletionException> { context.publish().join() }
+        val diagnostic = captureErrors { ctx ->
+            ctx.track("private-goal", mapOf("private-key" to Any()))
+            val error = assertFailsWith<CompletionException> { ctx.publish().join() }
             assertTrue(error.cause is IllegalStateException, error.cause.toString())
             assertEquals("Failed to serialize publish event", error.cause!!.message)
+            assertEquals(1, ctx.pendingCount)
         }
-        assertEquals("ABSmartly: Failed to serialize publish event", diagnostic.trim())
-        assertEquals(1, context.pendingCount)
+        assertEquals(failureDiagnostic, diagnostic)
         assertTrue(requests.isEmpty())
     }
 
     @Test
-    fun automaticPublishingReportsSerializationFailureWithoutALogger() {
-        val config = ClientConfig.create().setEndpoint("http://127.0.0.1:${server.address.port}")
-            .setAPIKey("test").setApplication("app").setEnvironment("test")
-        val observed = CountDownLatch(1)
-        val output = ByteArrayOutputStream()
-        val previous = System.err
-        ABsmartly.create(ABSmartlyConfig.create().setClient(Client.create(config))).use { automatic ->
-            val ctx = automatic.createContextWith(ContextConfig.create().setUnit("user", "1").setPublishDelay(25), ContextData())
-            try {
-                System.setErr(object : PrintStream(output) {
-                    override fun println(message: String?) {
-                        super.println(message)
-                        if (message?.contains("Failed to serialize publish event") == true) observed.countDown()
-                    }
-                })
-                ctx.track("private-goal", mapOf("secret" to Any()))
-                assertTrue(observed.await(5, TimeUnit.SECONDS))
-            } finally {
-                System.setErr(previous)
-            }
+    @ResourceLock(Resources.SYSTEM_ERR)
+    fun diagnosticCaptureExcludesOtherContexts() {
+        context.track("other", mapOf("unsupported" to Any()))
+        val diagnostic = captureErrors {
+            assertFailsWith<CompletionException> { context.publish().join() }
         }
-        assertTrue(output.toString("UTF-8").trim().lines().all { it == "ABSmartly: Failed to serialize publish event" })
+        assertEquals("", diagnostic)
+        assertEquals(1, context.pendingCount)
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_ERR)
+    fun automaticPublishingReportsSerializationFailureWithoutALogger() {
+        val diagnostic = captureErrors(automatic = true) { ctx ->
+            ctx.track("private-goal", mapOf("secret" to Any()))
+        }
+        assertEquals(failureDiagnostic, diagnostic)
         assertTrue(requests.isEmpty())
     }
 
