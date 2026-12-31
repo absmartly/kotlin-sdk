@@ -7,8 +7,12 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo
 import com.fasterxml.jackson.annotation.JsonUnwrapped
 import com.fasterxml.jackson.annotation.JsonValue
 import com.fasterxml.jackson.annotation.ObjectIdGenerators
+import com.fasterxml.jackson.core.JsonGenerator
 import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.JsonSerializer
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.SerializerProvider
+import com.fasterxml.jackson.databind.annotation.JsonSerialize
 import com.sun.net.httpserver.HttpServer
 import org.junit.jupiter.api.parallel.ResourceLock
 import org.junit.jupiter.api.parallel.Resources
@@ -659,6 +663,203 @@ class PublishBatchesTest {
             assertEquals(4, actual.at("/1/nested/1/amount").intValue())
         }
         assertEquals(0, context.pendingCount)
+    }
+
+    private class SnapshotRow(private val available: Boolean) {
+        val value: Int get() {
+            check(available)
+            return 42
+        }
+    }
+
+    private class RowSource {
+        var available = false
+        @get:JsonValue val data: Map<String, Any> get() = mapOf("rows" to listOf(SnapshotRow(available)).iterator())
+    }
+
+    @Test
+    fun iteratorRowRestoresEnclosingGetterWhenRowFails() {
+        val source = RowSource()
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/goals/0/properties/data/rows").toString()) }
+        context.track("first", mapOf("data" to source))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        assertTrue(requests.isEmpty())
+        source.available = true
+        context.track("later", null)
+        context.publish().join()
+        assertEquals(listOf("""[{"value":42}]"""), seen.toList())
+        assertEquals(listOf(listOf("first", "later")), requests.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    private class MutableItems(var index: Int) {
+        val items: Sequence<Int> get() = sequenceOf(index)
+    }
+
+    @Test
+    fun iteratorRowKeepsEachLazyFieldOnAReusedBean() {
+        val row = MutableItems(0)
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = {
+            seen.add(it.at("/attributes/0/value").toString())
+            seen.add(it.at("/goals/0/properties/data").toString())
+        }
+        fun rows() = ReusedRows { id -> row.apply { index = id } }
+        context.setAttribute("data", rows())
+        context.track("first", mapOf("data" to rows()))
+        context.publish().join()
+        assertEquals(List(2) { """[{"index":1,"items":[1]},{"index":2,"items":[2]}]""" }, seen.toList())
+    }
+
+    @Test
+    fun iteratorRowReadsReusedGettersAcrossNestedIterators() {
+        val row = MutableItems(0)
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("data", ReusedRows { id -> listOf(row.apply { index = id }).iterator() })
+        context.track("first", null)
+        context.publish().join()
+        assertEquals("""[[{"index":1,"items":[1]}],[{"index":2,"items":[2]}]]""", seen.single())
+    }
+
+    @Test
+    fun iteratorRowReopensFailedRepeatableSource() {
+        val seen = CopyOnWriteArrayList<String>()
+        var available = false
+        val numbers = sequence {
+            yield(1)
+            check(available)
+            yield(2)
+        }
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("data", listOf(numbers).iterator())
+        context.track("first", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        assertTrue(requests.isEmpty())
+        available = true
+        context.publish().join()
+        assertEquals("[[1,2]]", seen.single())
+        assertEquals(0, context.pendingCount)
+    }
+
+    private class RowItems {
+        var index = 0
+        @get:JsonValue val items: Iterator<Int> get() = listOf(index).iterator()
+    }
+
+    @Test
+    fun iteratorRowReopensReusedSequencesAndAnnotatedIterators() {
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        val value = RowItems()
+        val numbers = sequence { yield(value.index) }
+        val row = mapOf("items" to numbers, "value" to value)
+        val rows = ReusedRows { value.index = it; row }
+        val sequences = ReusedRows { value.index = it; numbers }
+        context.setAttribute("data", listOf(rows, sequences))
+        context.track("first", null)
+        context.publish().join()
+        assertEquals("""[[{"items":[1],"value":[1]},{"items":[2],"value":[2]}],[[1],[2]]]""", seen.single())
+    }
+
+    private class RowDrain {
+        private val items = listOf(1, 2).iterator()
+        @get:JsonValue val data: List<Int> get() = items.asSequence().toList()
+    }
+
+    private class RowFailure {
+        var available = false
+        val data: Int get() {
+            check(available)
+            return 42
+        }
+    }
+
+    @Test
+    fun iteratorRowKeepsSuccessfulGetterWhenItsSiblingFails() {
+        val seen = CopyOnWriteArrayList<String>()
+        val source = RowFailure()
+        inspect = { seen.add(it.at("/attributes/0/value/0/0").toString()) }
+        context.setAttribute("rows", listOf(listOf(RowDrain(), source)).iterator())
+        context.track("first", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        assertTrue(requests.isEmpty())
+        source.available = true
+        context.publish().join()
+        assertEquals("[1,2]", seen.single())
+        assertEquals(0, context.pendingCount)
+    }
+
+    private class RowUnwrapped(val position: Int, @get:JsonUnwrapped val item: Identified)
+
+    @Test
+    fun iteratorRowReplaysUnwrappedIdentities() {
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("rows", ReusedRows { RowUnwrapped(it, Identified("x")) })
+        context.track("first", null)
+        context.publish().join()
+        assertEquals("""[{"position":1,"id":1,"name":"x"},{"position":2,"id":2,"name":"x"}]""", seen.single())
+    }
+
+    private class RowTyped(
+        @get:JsonTypeInfo(use = JsonTypeInfo.Id.CLASS, include = JsonTypeInfo.As.EXTERNAL_PROPERTY, property = "kind")
+        val item: Any
+    )
+
+    @Test
+    fun iteratorRowWritesExternalTypesOnRetry() {
+        val seen = CopyOnWriteArrayList<JsonNode>()
+        inspect = { seen.add(it.at("/goals/0/properties/rows")) }
+        respond = { if (it == 1) 401 else 200 }
+        fun rows() = ReusedRows { RowTyped(Identified("item-$it")) }
+        context.track("first", mapOf("rows" to rows()))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        context.publish().join()
+        assertEquals(List(2) { mapper.valueToTree<JsonNode>(rows()) }, seen.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    private class RowCodec : JsonSerializer<String>() {
+        override fun serialize(value: String, gen: JsonGenerator, serializers: SerializerProvider) {
+            gen.writeObject(mapOf("text" to value))
+        }
+    }
+
+    @JsonIdentityInfo(generator = ObjectIdGenerators.IntSequenceGenerator::class, property = "id")
+    private class EncodedItem(@get:JsonSerialize(using = RowCodec::class) val data: String)
+
+    @Test
+    fun iteratorRowReplaysWithTheOriginalCodec() {
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("rows", ReusedRows { EncodedItem("x$it") })
+        context.track("first", null)
+        context.publish().join()
+        assertEquals("""[{"id":1,"data":{"text":"x1"}},{"id":2,"data":{"text":"x2"}}]""", seen.single())
+    }
+
+    @JsonIdentityInfo(generator = ObjectIdGenerators.PropertyGenerator::class, property = "id")
+    private class RowIdentity(var id: Int, val cell: Map<String, Int>)
+
+    @Test
+    fun iteratorRowKeepsFirstIdentityAndNestedCell() {
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        val cell = mutableMapOf<String, Int>()
+        val item = RowIdentity(1, cell)
+        context.setAttribute("rows", ReusedRows { id ->
+            cell["value"] = id
+            item.id = id
+            listOf(item, RowIdentity(10 + id, cell))
+        })
+        context.track("first", null)
+        context.publish().join()
+        assertEquals("""[[{"id":1,"cell":{"value":1}},{"id":11,"cell":{"value":1}}],[1,{"id":12,"cell":{"value":2}}]]""", seen.single())
     }
 
     private class Cart(@get:JsonInclude(JsonInclude.Include.NON_EMPTY) val items: Iterator<Payment>)
