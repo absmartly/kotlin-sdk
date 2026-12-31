@@ -969,6 +969,56 @@ class PublishBatchesTest {
     }
 
     @Test
+    fun iteratorRowKeepsLaterReadsWhenARebuiltItemFailsEarlier() {
+        var earlyFailure = false
+        val later = RowFailure()
+        val rebuilt = object : AbstractList<RowFailure>() {
+            override val size = 1
+            override fun get(index: Int) = RowFailure().apply { available = !earlyFailure }
+        }
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { json -> seen.add(json.at("/goals/0/properties/rows/0/1").toString()) }
+        context.track("first", mapOf("rows" to listOf(listOf(rebuilt, RowDrain(), later)).iterator()))
+        repeat(2) { assertFailsWith<CompletionException> { context.publish().join() } }
+        later.available = true
+        earlyFailure = true
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertTrue(requests.isEmpty())
+        assertEquals(1, context.pendingCount)
+        earlyFailure = false
+        context.publish().join()
+        assertEquals(listOf("[1,2]"), seen.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun iteratorRowKeepsDrainingSequenceAcrossEarlierSizeRejection() {
+        val oversized = "x".repeat(11 shl 20)
+        val before = mutableMapOf("pad" to "")
+        val after = mutableMapOf("pad" to oversized)
+        val queue = ArrayDeque(listOf(1, 2))
+        val draining = sequence { while (queue.isNotEmpty()) yield(queue.removeFirst()) }
+        val rebuilt = object : AbstractList<Sequence<Int>>() {
+            override val size = 1
+            override fun get(index: Int) = sequenceOf(1)
+        }
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { json -> seen.add(json.at("/attributes/0/value/0/2").toString()) }
+        context.setAttribute("rows", listOf(listOf(rebuilt, before, draining, after)).iterator())
+        context.track("first", null)
+        repeat(2) { assertFailsWith<CompletionException> { context.publish().join() } }
+        after["pad"] = ""
+        before["pad"] = oversized
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertTrue(requests.isEmpty())
+        assertEquals(1, context.pendingCount)
+        before["pad"] = ""
+        context.publish().join()
+        assertEquals(listOf("[1,2]"), seen.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
     fun iteratorRowKeepsSuccessfulGetterWhenItsSiblingFails() {
         val seen = CopyOnWriteArrayList<String>()
         val source = RowFailure()
