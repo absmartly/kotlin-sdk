@@ -176,7 +176,9 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                     check(wrapper.row == null)
                     if (generator is PropertyBasedObjectIdGenerator && objectId.id == null) {
                         wrapper.identity?.let { snapshot ->
-                            objectId.id = snapshot.ids.getOrPut(ReplayKey(value)) { objectId.generateId(value) }
+                            val key = ReplayKey(value)
+                            wrapper.resumed[snapshot]?.identifiers?.add(key)
+                            objectId.id = snapshot.ids.getOrPut(key) { objectId.generateId(value) }
                         }
                     }
                     wrapper.objectIds++
@@ -273,7 +275,9 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 return writeField(bean, gen, provider, wrapper)
             }
             if (snapshot != null) {
-                val fields = snapshot.fields.getOrPut(ReplayKey(bean)) { mutableMapOf() }
+                val key = ReplayKey(bean)
+                wrapper.resumed[snapshot]?.fields?.add(key)
+                val fields = snapshot.fields.getOrPut(key) { mutableMapOf() }
                 if (source in fields) {
                     fields[source]?.let {
                         gen.writeFieldName(serializedName)
@@ -381,7 +385,6 @@ class DefaultContextEventSerializer : ContextEventSerializer {
     private class Read(val index: Int, val iterator: Iterator<*>, val field: Pair<ReplayKey, ReplayField>?)
 
     private class Records {
-        var attempt = 0L
         val opened = mutableMapOf<ReplayKey, History>()
         val histories = mutableMapOf<ReplayKey, History>()
         val interrupted = mutableMapOf<History, Read>()
@@ -401,6 +404,38 @@ class DefaultContextEventSerializer : ContextEventSerializer {
             }
             for ((history, read) in reads) {
                 if (history.incomplete) interrupted[history] = read
+            }
+        }
+    }
+
+    private class ReadCounts(pending: ReadValues) {
+        val getters = if (pending.hasValues) pending.values.size else 0
+        val sources = if (pending.hasSources) pending.sources.size else 0
+        val fields = if (pending is IdentityValues) pending.fields.size else 0
+        val identifiers = if (pending is IdentityValues && pending.hasIds) pending.ids.size else 0
+    }
+
+    private class RowReads(pending: ReadValues) {
+        private val before = ReadCounts(pending)
+        val getters = mutableSetOf<Pair<ReplayKey, AnnotatedMember>>()
+        val sources = mutableSetOf<ReplayKey>()
+        val fields = mutableSetOf<ReplayKey>()
+        val identifiers = mutableSetOf<ReplayKey>()
+
+        private fun <K> prune(keys: MutableSet<K>, seen: Set<K>, original: Int, recorded: Int?) {
+            if (keys.size <= original) return
+            val start = recorded ?: 0
+            var index = 0
+            keys.removeIf { index++ in start until start + seen.size && it !in seen }
+        }
+
+        fun retire(pending: ReadValues) {
+            val recorded = (pending as? IdentityValues)?.recorded
+            if (pending.hasValues) prune(pending.values.keys, getters, before.getters, recorded?.getters)
+            if (pending.hasSources) prune(pending.sources.keys, sources, before.sources, recorded?.sources)
+            if (pending is IdentityValues) {
+                prune(pending.fields.keys, fields, before.fields, recorded?.fields)
+                if (pending.hasIds) prune(pending.ids.keys, identifiers, before.identifiers, recorded?.identifiers)
             }
         }
     }
@@ -426,11 +461,13 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         var pendingField: Pair<ReplayKey, ReplayField>? = null
         var pendingAccessor: Pair<ReplayKey, AnnotatedMember>? = null
         private val reads = mutableMapOf<History, Read>()
+        val resumed = mutableMapOf<ReadValues, RowReads>()
         private var oversized = false
 
         fun nextFlush() = ReplayValue(value, records)
 
-        private val values get() = row?.pending?.values ?: identity?.values ?: savedValues
+        private val scope get() = row?.pending ?: identity
+        private val values get() = scope?.values ?: savedValues
 
         fun saved(key: Pair<ReplayKey, AnnotatedMember>, read: () -> Any?): Supplier<Any?> {
             val current = values
@@ -438,7 +475,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 val value = read()
                 Supplier { value }.also { current[key] = it }
             }
-            if (current === savedValues) visited?.add(key)
+            if (current === savedValues) visited?.add(key) else resumed[scope]?.getters?.add(key)
             return saved
         }
 
@@ -452,6 +489,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                     val previous = parent[key]
                     if (saved != null && (previous == null || previous is RowValue)) {
                         parent[key] = if (saved is RowValue) saved else RowValue(saved)
+                        resumed[scope]?.getters?.add(key)
                     }
                 }
             }
@@ -467,7 +505,8 @@ class DefaultContextEventSerializer : ContextEventSerializer {
 
         fun source(value: Any, create: () -> Iterator<*>): Iterator<*> {
             val key = ReplayKey(value)
-            val openedSources = row?.pending?.sources ?: identity?.sources ?: sources
+            val openedSources = scope?.sources ?: sources
+            resumed[scope]?.sources?.add(key)
             val cached = openedSources[key]
             val opened = cached ?: try {
                 create()
@@ -498,15 +537,13 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         }
 
         fun resume(pending: ReadValues) {
-            if (pending is IdentityValues) {
-                if (pending.lastAttempt == records.attempt) return
-                pending.lastAttempt = records.attempt
-                pending.retire()
-            }
+            if (pending in resumed) return
+            if (pending is IdentityValues) pending.retire()
             if (pending.hasValues) pending.values.keys.removeIf { it.first.get() == null }
             if (pending.hasSources) pending.sources.entries.removeIf { (key, source) ->
                 key.get() == null || records.history(source).needsReopen
             }
+            resumed[pending] = RowReads(pending)
             pending.identity?.let { resume(it) }
         }
 
@@ -542,7 +579,6 @@ class DefaultContextEventSerializer : ContextEventSerializer {
 
         fun write(gen: JsonGenerator, provider: SerializerProvider, property: BeanProperty?): kotlin.Unit = synchronized(records) {
             encoded?.let { return@synchronized gen.writeRawValue(it) }
-            records.attempt++
             savedValues.keys.removeIf { it.first.get() == null }
             fields?.keys?.removeIf { it.get() == null }
             sources.keys.removeIf { it.get() == null }
@@ -571,6 +607,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 if (generateSequence<Throwable>(error) { it.cause }.none { it is PublishSizeLimit }) {
                     retireUnused(complete = false)
                 }
+                resumed.forEach { (pending, used) -> used.retire(pending) }
                 throw error
             } finally {
                 row = null
@@ -579,6 +616,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 records.finish(reads)
                 if (encoded != null) savedValues.clear()
                 reads.clear()
+                resumed.clear()
                 sources.values.removeIf { records.history(it).failure != null }
             }
         }
@@ -615,7 +653,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 isUnwrappingSerializer -> row.buffer.position(gen) + if (context.entryCount > 0) 1 else 0
                 else -> row.buffer.valueStart(gen)
             }
-            if (replay != null) wrapper?.resume(replay)
+            if (replay?.recorded != null) wrapper?.resume(replay)
             val parentBuffer = wrapper?.identityBuffer
             if (snapshot != null && snapshot !== previous && wrapper != null) {
                 val bytes = row?.buffer?.bytes ?: RowBytes((gen.outputTarget as LimitedOutput).size() + gen.outputBuffered)
@@ -630,6 +668,9 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                         write(value, output, serializers, type, snapshot)
                     })
                 }
+            } catch (error: Exception) {
+                replay?.keepRecording()
+                throw error
             } finally {
                 wrapper?.identityBuffer = parentBuffer
                 wrapper?.identity = previous
@@ -639,14 +680,21 @@ class DefaultContextEventSerializer : ContextEventSerializer {
     }
 
     private class IdentityValues : ReadValues() {
-        var lastAttempt = 0L
+        var recorded: ReadCounts? = null
+            private set
         val fields = mutableMapOf<ReplayKey, MutableMap<ReplayField, RecordedRow?>>()
         private val identifiers = lazy { mutableMapOf<ReplayKey, Any?>() }
+        val hasIds get() = identifiers.isInitialized()
         val ids by identifiers
+
+        fun keepRecording() {
+            if (recorded == null) recorded = ReadCounts(this)
+            identity?.keepRecording()
+        }
 
         fun retire() {
             fields.keys.removeIf { it.get() == null }
-            if (identifiers.isInitialized()) ids.keys.removeIf { it.get() == null }
+            if (hasIds) ids.keys.removeIf { it.get() == null }
         }
     }
 

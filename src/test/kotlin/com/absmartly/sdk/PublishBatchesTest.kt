@@ -721,6 +721,38 @@ class PublishBatchesTest {
     }
 
     @Test
+    fun iteratorRowKeepsOtherDefinitionsWhenSplitReadsFailInTurn() {
+        val first = RowFailure().apply { available = true }
+        val second = RowFailure().apply { available = true }
+        val shared = listOf(RowWithDrain(first), RowWithDrain(second))
+        val cell = mutableMapOf<String, Int>()
+        val rows = ReusedRows { id ->
+            cell["value"] = id
+            shared + RowWithDrain(cell)
+        }
+        val seen = CopyOnWriteArrayList<List<Int>>()
+        inspect = { json ->
+            val values = json.at("/goals/0/properties/rows")
+            if (values.isArray) seen.add(values.map { it.last()["cell"]["value"].intValue() })
+        }
+        respond = {
+            if (it == 2) first.available = false
+            if (it == 1) 413 else 200
+        }
+        context.track("first", mapOf("shared" to shared))
+        context.track("second", mapOf("rows" to rows))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        first.available = true
+        second.available = false
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        second.available = true
+        context.publish().join()
+        assertEquals(listOf(listOf(1, 2)), seen.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
     fun iteratorRowContinuesDrainingSequenceAfterElementFailure() {
         val gate = RowFailure()
         val queue = ArrayDeque(listOf(1, 2, gate, 4))
