@@ -31,9 +31,9 @@ class Client private constructor(config: ClientConfig, private val httpClient: H
     private val url: String
     private val query: Map<String, String>
     private val headers: Map<String, String>
-    private val executor: Executor?
+    internal val executor: Executor
     private var deserializer: ContextDataDeserializer
-    private var serializer: ContextEventSerializer
+    internal val serializer: ContextEventSerializer
 
     // The configured application and environment names, made available to audiences and rule conditions.
     val application: String
@@ -70,7 +70,7 @@ class Client private constructor(config: ClientConfig, private val httpClient: H
         this.applicationVersion = config.applicationVersion ?: "0"
 
         url = "$endpoint/context"
-        executor = config.executor
+        executor = config.executor ?: ForkJoinPool.commonPool()
         deserializer = config.deserializer ?: DefaultContextDataDeserializer()
         serializer = config.serializer ?: DefaultContextEventSerializer()
 
@@ -105,19 +105,36 @@ class Client private constructor(config: ClientConfig, private val httpClient: H
         }
     }
 
-    fun publish(event: PublishEvent): CompletableFuture<Void> {
+    fun publish(event: PublishEvent): CompletableFuture<Void> = publishBatch(event, null).thenAccept { }
+
+    internal fun publishBatch(
+        event: PublishEvent,
+        limit: Int?,
+        checkEnvelope: Boolean = false,
+        executor: Executor = this.executor,
+        notify: Boolean = false
+    ): CompletableFuture<PublishEvent> {
         return CompletableFuture.supplyAsync({
-            serializer.serialize(event)
-        }, executor ?: ForkJoinPool.commonPool()).thenCompose { content ->
-            if (content != null) {
-                httpClient.put(url, null, headers, content)
+            val content = if (limit != null && serializer is DefaultContextEventSerializer) {
+                if (checkEnvelope) serializer.checkEnvelope(event)
+                serializer.serializeBatch(event, limit)
             } else {
-                throw IllegalStateException("Failed to serialize publish event")
+                serializer.serialize(event) ?: throw IllegalStateException("Failed to serialize publish event")
             }
-        }.thenAccept { response ->
-            val code = response.statusCode
-            if (code / 100 != 2) {
-                throw Exception("HTTP $code: ${response.statusMessage} - ${String(response.content ?: ByteArray(0))}")
+            if (limit != null && content.size > limit) throw PublishSizeLimit()
+            val notification = if (notify && serializer is DefaultContextEventSerializer) {
+                serializer.readNotification(content)
+            } else event
+            content to notification
+        }, executor).thenCompose { (content, notification) ->
+            httpClient.put(url, null, headers, content).thenApply { response ->
+                val code = response.statusCode
+                if (code / 100 != 2) {
+                    val message = "HTTP $code: ${response.statusMessage} - ${String(response.content)}"
+                    if (limit != null && code == 413) throw PublishRejected(message)
+                    throw Exception(message)
+                }
+                notification
             }
         }
     }

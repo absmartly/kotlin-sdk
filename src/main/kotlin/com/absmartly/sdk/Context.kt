@@ -2,9 +2,9 @@ package com.absmartly.sdk
 
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import java.io.Closeable
+import java.util.IdentityHashMap
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -141,8 +141,14 @@ class Context private constructor(
     private val overrides = ConcurrentHashMap<String, Int>()
     private val cassignments = ConcurrentHashMap<String, Int>()
     private val attributes_ = mutableListOf<Attribute>()
-    private val exposures_ = ConcurrentLinkedQueue<Exposure>()
-    private val achievements_ = ConcurrentLinkedQueue<GoalAchievement>()
+    private val batchSerializer = (eventHandler as? DefaultContextPublisher)?.client?.serializer as? DefaultContextEventSerializer
+    private val wireAttributes = mutableListOf<Attribute>()
+    private var activeAttributes: List<Attribute>? = null
+    private val eventLock_ = Any()
+    private var exposures_ = mutableListOf<Exposure>()
+    private var achievements_ = mutableListOf<GoalAchievement>()
+    private var deferred_ = DeferredEvents()
+    private var hasNewEvents = false
     private val hashedUnits_ = ConcurrentHashMap<String, ByteArray>()
     private val assigners_ = ConcurrentHashMap<String, VariantAssigner>()
 
@@ -157,13 +163,14 @@ class Context private constructor(
     @Volatile private var readyError_: Throwable? = null
     private val closed_ = AtomicBoolean(false)
     private val closing_ = AtomicBoolean(false)
+    private val publishExecutor = (eventHandler as? DefaultContextPublisher)?.let { PublishExecutor(it.client.executor, closing_) }
 
     private val lifecycleLock_ = ReentrantReadWriteLock()
     @Volatile private var publishTask_: ScheduledFuture<*>? = null
     @Volatile private var refreshTask_: ScheduledFuture<*>? = null
 
     @Volatile private var scheduledRefresh_: CompletableFuture<Void>? = null
-    private val inFlight_: MutableSet<CompletableFuture<Void>> = ConcurrentHashMap.newKeySet()
+    private val inFlight_ = mutableSetOf<CompletableFuture<Void>>()
     private val refreshSeq_ = java.util.concurrent.atomic.AtomicLong(0)
     private val refreshLock_ = Any()
     private var appliedRefreshSeq_ = 0L
@@ -382,7 +389,9 @@ class Context private constructor(
     fun setAttribute(name: String, value: Any?) {
         checkNotClosed()
         synchronized(attributes_) {
-            attributes_.add(Attribute(name, value, System.currentTimeMillis()))
+            val attribute = Attribute(name, value, System.currentTimeMillis())
+            attributes_.add(attribute)
+            wireAttributes.add(if (batchSerializer == null) attribute else Attribute(name, batchSerializer.replayable(value), attribute.setAt))
         }
         attrsSeq_.incrementAndGet()
     }
@@ -482,22 +491,26 @@ class Context private constructor(
             achievedAt = System.currentTimeMillis(),
             properties = properties?.let { java.util.TreeMap(it) }
         )
+        val values = achievement.properties
+        val queued = if (batchSerializer != null && values != null) {
+            GoalAchievement(goalName, achievement.achievedAt, values.mapValues { batchSerializer.replayableGoal(it.value) })
+        } else achievement
         val lock = lifecycleLock_.readLock()
         lock.lock()
         try {
             checkNotClosed()
-            achievements_.add(achievement)
-            pendingCount_.incrementAndGet()
+            synchronized(eventLock_) {
+                achievements_.add(queued)
+                hasNewEvents = true
+                pendingCount_.incrementAndGet()
+            }
         } finally {
             lock.unlock()
         }
         logEvent(ContextEventLogger.EventType.Goal, achievement)
     }
 
-    fun publish(): CompletableFuture<Void> {
-        checkNotClosed()
-        return flush()
-    }
+    fun publish(): CompletableFuture<Void> = flush()
 
     override fun close() {
         if (closed_.get()) return
@@ -512,18 +525,21 @@ class Context private constructor(
         }
         if (won) {
             stopTimers()
+            val earlier = synchronized(eventLock_) { inFlight_.toList() }
             var failure: Throwable? = null
             try {
                 if (pendingCount_.get() > 0) {
-                    flush().join()
+                    flush(finalPublish = true).join()
                 }
             } catch (e: Throwable) {
                 failure = e
             }
-            for (f in inFlight_.toList()) {
+            publishExecutor?.drain()
+            for (f in earlier) {
                 try {
                     f.join()
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (failure == null && pendingCount_.get() != 0) failure = e
                 }
             }
             if (failure != null) {
@@ -868,8 +884,11 @@ class Context private constructor(
                 custom = assignment.custom,
                 audienceMismatch = assignment.audienceMismatch
             ).apply { ruleOverride = assignment.ruleOverride }
-            exposures_.add(exposure)
-            pendingCount_.incrementAndGet()
+            synchronized(eventLock_) {
+                exposures_.add(exposure)
+                hasNewEvents = true
+                pendingCount_.incrementAndGet()
+            }
             publishedExposure = exposure
         } finally {
             lock.unlock()
@@ -877,18 +896,19 @@ class Context private constructor(
         logEvent(ContextEventLogger.EventType.Exposure, publishedExposure)
     }
 
-    private fun flush(): CompletableFuture<Void> {
-        if (pendingCount_.get() <= 0) {
-            return CompletableFuture.completedFuture(null)
-        }
-        // Registered before draining so close() can never miss a publish that has drained but not yet returned.
+    private fun flush(finalPublish: Boolean = false): CompletableFuture<Void> {
         val placeholder = CompletableFuture<Void>()
-        inFlight_.add(placeholder)
-        placeholder.whenComplete { _, _ -> inFlight_.remove(placeholder) }
+        synchronized(eventLock_) {
+            if (!finalPublish) checkNotClosed()
+            if (pendingCount_.get() == 0) return CompletableFuture.completedFuture(null)
+            inFlight_.add(placeholder)
+        }
+        placeholder.whenComplete { _, _ -> synchronized(eventLock_) { inFlight_.remove(placeholder) } }
         try {
-            return flushInternal().also { f ->
-                f.whenComplete { _, ex -> if (ex != null) placeholder.completeExceptionally(ex) else placeholder.complete(null) }
+            flushInternal().whenComplete { _, ex ->
+                if (ex != null) placeholder.completeExceptionally(ex) else placeholder.complete(null)
             }
+            return placeholder.thenApply { it }
         } catch (e: Throwable) {
             placeholder.completeExceptionally(e)
             throw e
@@ -905,22 +925,30 @@ class Context private constructor(
             com.absmartly.sdk.Unit(type, String(getUnitHash(type, uid), Charsets.US_ASCII))
         }
 
-        val exposureList = mutableListOf<Exposure>()
-        val goalList = mutableListOf<GoalAchievement>()
-
-        while (true) {
-            val e = exposures_.poll() ?: break
-            exposureList.add(e)
+        val exposureList: List<Exposure>
+        val goalList: List<GoalAchievement>
+        val deferred: DeferredEvents
+        val refreshAttributes: Boolean
+        synchronized(eventLock_) {
+            if (pendingCount_.get() == 0) return CompletableFuture.completedFuture(null)
+            exposureList = exposures_
+            goalList = achievements_
+            deferred = deferred_
+            refreshAttributes = hasNewEvents
+            hasNewEvents = false
+            deferred_ = DeferredEvents()
+            exposures_ = mutableListOf()
+            achievements_ = mutableListOf()
+            pendingCount_.set(0)
         }
-        while (true) {
-            val g = achievements_.poll() ?: break
-            goalList.add(g)
-        }
-        val drained = exposureList.size + goalList.size
-        pendingCount_.addAndGet(-drained)
 
         val attrList = synchronized(attributes_) {
-            if (attributes_.isEmpty()) null else attributes_.toList()
+            if (wireAttributes.isEmpty()) null else {
+                if (batchSerializer != null && (activeAttributes != null || refreshAttributes)) {
+                    wireAttributes.replaceAll(batchSerializer::nextFlush)
+                }
+                wireAttributes.toList().also { activeAttributes = it }
+            }
         }
 
         // sdk_name and sdk_version only; application and environment are evaluation-only, as the collector attaches
@@ -932,7 +960,9 @@ class Context private constructor(
             val stamp = minOf(
                 publishedAt,
                 exposureList.minOfOrNull { it.exposedAt } ?: publishedAt,
-                goalList.minOfOrNull { it.achievedAt } ?: publishedAt
+                goalList.minOfOrNull { it.achievedAt } ?: publishedAt,
+                deferred.exposures.minOfOrNull { it.exposedAt } ?: publishedAt,
+                deferred.goals.minOfOrNull { it.achievedAt } ?: publishedAt
             )
             buildList {
                 fun addSystem(name: String, value: Any?) {
@@ -953,32 +983,111 @@ class Context private constructor(
             attributes = publishedAttributes
         )
 
-        // Like the JavaScript SDK, the publish event is logged once the batch is delivered.
-        if (eventHandler != null) {
-            val requeue = { exception: Throwable ->
-                for (exposure in exposureList) {
-                    exposures_.add(exposure)
-                }
-                for (goal in goalList) {
-                    achievements_.add(goal)
-                }
-                pendingCount_.addAndGet(drained)
-                logEvent(ContextEventLogger.EventType.Error, exception)
+        fun restore(pending: DeferredEvents, retry: DeferredEvents = DeferredEvents()) {
+            synchronized(eventLock_) {
+                exposures_.addAll(0, pending.exposures)
+                achievements_.addAll(0, pending.goals)
+                deferred_ = DeferredEvents(retry.exposures + deferred_.exposures, retry.goals + deferred_.goals)
+                pendingCount_.addAndGet(pending.size + retry.size)
             }
-            val future = try {
-                eventHandler.publish(this, event)
-            } catch (e: Exception) {
-                requeue(e)
-                return CompletableFuture<Void>().also { it.completeExceptionally(e) }
-            }
-            val tracked = future.whenComplete { _, exception ->
-                if (exception != null) requeue(exception) else logEvent(ContextEventLogger.EventType.Publish, event)
-            }
-            return tracked
         }
 
-        logEvent(ContextEventLogger.EventType.Publish, event)
-        return CompletableFuture.completedFuture(null)
+        if (eventHandler is DefaultContextPublisher) {
+            val notifications = if (eventLogger != null) ArrayDeque<PublishEvent>() else null
+            val snapshots = notifications?.let { IdentityHashMap<Any, Any>() }
+            val batches = PublishBatches(
+                event, deferred, eventHandler, checkNotNull(publishExecutor), notifications != null
+            ) { batch, notification ->
+                if (snapshots != null) batchSerializer?.prepareNotification(batch, notification, snapshots)
+                notifications?.addLast(notification)
+                batchSerializer?.releaseGoals(batch)
+            }
+            return batches.publish().whenComplete { _, error ->
+                if (error != null) {
+                    if (attrList != null && batchSerializer != null) {
+                        synchronized(attributes_) {
+                            if (activeAttributes === attrList) activeAttributes = null
+                        }
+                    }
+                    restore(batches.pending(), batches.retry())
+                }
+                try {
+                    snapshots?.clear()
+                    while (!notifications.isNullOrEmpty()) {
+                        logEvent(ContextEventLogger.EventType.Publish, notifications.removeFirst())
+                    }
+                } finally {
+                    if (error != null) logEvent(ContextEventLogger.EventType.Error, error)
+                }
+            }
+        }
+
+        val future: CompletableFuture<Void> = try {
+            if (eventHandler == null) CompletableFuture.completedFuture(null)
+            else checkNotNull(eventHandler.publish(this, event))
+        } catch (error: Exception) {
+            CompletableFuture<Void>().also { it.completeExceptionally(error) }
+        }
+        return future.whenComplete { _, error ->
+            if (error != null) {
+                restore(DeferredEvents(exposureList, goalList))
+                logEvent(ContextEventLogger.EventType.Error, error)
+            } else logEvent(ContextEventLogger.EventType.Publish, event)
+        }
+    }
+
+    private fun notification(batch: PublishEvent): PublishEvent {
+        val copies = IdentityHashMap<Any, Any>()
+        fun copy(input: Any?): Any? {
+            val value = input ?: return null
+            copies[value]?.let { return it }
+            return when (value) {
+                is Map<*, *> -> linkedMapOf<Any?, Any?>().also { result ->
+                    copies[value] = result
+                    value.forEach { (key, item) -> result[key] = copy(item) }
+                }
+                is Collection<*> -> {
+                    val result = when (value) {
+                        is Set<*> -> linkedSetOf<Any?>()
+                        is java.util.LinkedList<*> -> java.util.LinkedList<Any?>()
+                        else -> arrayListOf<Any?>()
+                    }
+                    copies[value] = result
+                    value.mapTo(result) { copy(it) }
+                }
+                is Array<*> -> {
+                    var result = java.lang.reflect.Array.newInstance(value.javaClass.componentType, value.size) as Array<*>
+                    copies[value] = result
+                    for (i in value.indices) {
+                        val item = copy(value[i])
+                        if (item != null && !result.javaClass.componentType.isInstance(item)) {
+                            result = Array<Any?>(value.size) { if (it < i) result[it] else null }
+                            copies[value] = result
+                        }
+                        java.lang.reflect.Array.set(result, i, item)
+                    }
+                    result
+                }
+                is java.util.Date -> value.clone()
+                is java.util.Calendar -> value.clone()
+                is com.fasterxml.jackson.databind.JsonNode -> value.deepCopy<com.fasterxml.jackson.databind.JsonNode>()
+                is ByteArray -> value.clone()
+                is ShortArray -> value.clone()
+                is IntArray -> value.clone()
+                is LongArray -> value.clone()
+                is FloatArray -> value.clone()
+                is DoubleArray -> value.clone()
+                is CharArray -> value.clone()
+                is BooleanArray -> value.clone()
+                else -> value
+            }
+        }
+        batch.units = batch.units?.map { Unit(it.type, it.uid) }
+        batch.attributes = batch.attributes?.map { Attribute(it.name, copy(it.value), it.setAt) }
+        batch.goals = batch.goals?.map { goal ->
+            GoalAchievement(goal.name, goal.achievedAt, goal.properties?.mapValues { copy(it.value) })
+        }
+        return batch
     }
 
     private fun getUnitHash(unitType: String, uid: Any): ByteArray {
@@ -1028,7 +1137,12 @@ class Context private constructor(
 
     private fun logEvent(type: ContextEventLogger.EventType, data: Any?) {
         try {
-            eventLogger?.handleEvent(this, type, data)
+            val logger = eventLogger ?: return
+            val payload = if (type == ContextEventLogger.EventType.Publish && data is PublishEvent &&
+                eventHandler is DefaultContextPublisher) {
+                notification(data)
+            } else data
+            logger.handleEvent(this, type, payload)
         } catch (_: Exception) {
         }
     }

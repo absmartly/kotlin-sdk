@@ -6,6 +6,7 @@ No version bump: the SDK has never been released (no tags, nothing published), s
 
 ### Fixed
 
+- The default publisher splits large queues into sequential requests. Each accepted batch emits a `Publish` event. Retries keep only unconfirmed events and let new events pass previously rejected ones.
 - Refresh on a context whose initial load failed is a successful no-op and the context stays failed (refresh used to clear the failed state).
 - The `Ready` event is logged before readiness is signalled, so a caller woken by `waitUntilReady` already sees it.
 - A failed refresh logs an `Error` event.
@@ -33,7 +34,7 @@ No version bump: the SDK has never been released (no tags, nothing published), s
 
 - Units keep the type they were set with. `setUnit(type, Number)` and `ContextConfig.setUnit(type, Number)` are new; `getUnit` returns `Any?` and `getUnits`/`ContextConfig.getUnits` return `Map<String, Any>`. A numeric UID hashes as its rounded integer form, like JavaScript's `toFixed(0)` (`125.75` hashes as `"126"`). Units given in `ContextConfig` are validated the same way as `setUnit`.
 - `close()` whose final publish fails now throws the publish error, keeps the events queued and leaves the context open so it can be retried. Before, the context was closed anyway.
-- The `Publish` event is logged after the publisher delivers the batch, not before; a failed publish logs only `Error`.
+- The SDK logs `Publish` after delivery. If the default publisher delivers some batches before a flush fails, it logs `Publish` for each delivered batch followed by `Error`. If no batch was delivered, it logs only `Error`.
 - Reads before the context is ready or after close now throw `IllegalStateException`, matching the JavaScript SDK (`_checkReady`). Affected: `getTreatment`, `peekTreatment`, `getVariableValue`, `peekVariableValue`, `variableKeys`, `customFieldKeys`, `getCustomFieldValue`, `getCustomFieldValueType`. `experiments` only requires ready and stays available after close.
   - Old (this PR branch): returned defaults (`0`, the default value, empty collections, `null`).
   - New: throws, with the messages below.
