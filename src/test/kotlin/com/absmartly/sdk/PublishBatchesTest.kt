@@ -497,6 +497,170 @@ class PublishBatchesTest {
         }
     }
 
+    private class ReusedRows<T>(private val read: (Int) -> T) : Iterator<T> {
+        private var index = 0
+        override fun hasNext() = index < 2
+        override fun next() = read(++index)
+    }
+
+    @Test
+    fun iteratorRowKeepsFirstReadWithoutLogger() {
+        val seen = CopyOnWriteArrayList<List<Int>>()
+        inspect = { json -> seen.add(json.at("/attributes/0/value").map { it["id"].intValue() }) }
+        ABsmartly.create(ABSmartlyConfig.create().setClient(Client.create(clientConfig()))).use { publishing ->
+            val ctx = publishing.createContextWith(ContextConfig.create().setUnit("user", "1").setPublishDelay(-1), ContextData())
+            val row = mutableMapOf<String, Int>()
+            ctx.setAttribute("rows", ReusedRows { id -> row.apply { put("id", id) } })
+            ctx.track("first", null)
+            ctx.publish().join()
+            assertEquals(listOf(listOf(1, 2)), seen.toList())
+            assertEquals(0, ctx.pendingCount)
+        }
+    }
+
+    @Test
+    fun iteratorRowKeepsNestedValuesAcrossSplitRetryAndLoggerEdits() {
+        val seen = CopyOnWriteArrayList<String>()
+        val confirmed = CopyOnWriteArrayList<String>()
+        val cell = mutableMapOf("id" to 0)
+        val numbers = intArrayOf(0)
+        val rows = ReusedRows { id ->
+            numbers[0] = id
+            cell["id"] = id
+            mapOf("cells" to listOf(cell, numbers))
+        }
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        onPublish = { event ->
+            val value = event.attributes!!.single().value as List<*>
+            confirmed.add(mapper.writeValueAsString(value))
+            val cells = (value.first() as Map<*, *>)["cells"] as List<*>
+            (cells.first() as MutableMap<*, *>).clear()
+        }
+        respond = { if (it == 1) 413 else if (it == 3) 401 else 200 }
+        context.setAttribute("rows", rows)
+        context.track("first", null)
+        context.track("second", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        context.publish().join()
+        context.track("third", null)
+        context.publish().join()
+        val expected = """[{"cells":[{"id":1},[1]]},{"cells":[{"id":2},[2]]}]"""
+        assertEquals(List(5) { expected }, seen.toList())
+        assertEquals(List(3) { expected }, confirmed.toList())
+        assertEquals(2, cell["id"])
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun iteratorRowRebuildsReferencesAlongsideMutableCells() {
+        val shared = Identified("x")
+        val row = mutableMapOf<String, Any>("item" to shared)
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        respond = { if (it == 1) 413 else 200 }
+        context.setAttribute("rows", sequence {
+            for (id in 1..2) {
+                row["index"] = id
+                yield(row)
+            }
+        })
+        context.track("first", mapOf("item" to shared))
+        context.track("second", null)
+        context.publish().join()
+        val reference = """[{"item":1,"index":1},{"item":1,"index":2}]"""
+        val definition = """[{"item":{"id":1,"name":"x"},"index":1},{"item":1,"index":2}]"""
+        assertEquals(listOf(reference, reference, definition), seen.toList())
+    }
+
+    @JsonTypeInfo(use = JsonTypeInfo.Id.CLASS)
+    private class MutablePayment(var amount: Int)
+    private class PaymentRows(val items: Iterator<MutablePayment>)
+
+    @Test
+    fun iteratorRowReadsEachTypedBeanBeforeAdvancing() {
+        val item = MutablePayment(1)
+        val data = PaymentRows(ReusedRows { item.apply { amount = it } })
+        val expected = mapper.valueToTree<JsonNode>(PaymentRows(listOf(MutablePayment(1), MutablePayment(2)).iterator()))
+        val seen = CopyOnWriteArrayList<JsonNode>()
+        inspect = { seen.add(it.at("/attributes/0/value")) }
+        context.setAttribute("rows", data)
+        context.track("first", null)
+        context.publish().join()
+        assertEquals(expected, seen.single())
+    }
+
+    @Test
+    fun iteratorRowStopsBeforeAdvancingPastAnOversizedValue() {
+        val seen = CopyOnWriteArrayList<String>()
+        val row = mutableMapOf<String, Any>()
+        val reads = AtomicInteger()
+        val rows = object : Iterator<Map<String, Any>> {
+            override fun hasNext() = reads.get() < 3
+            override fun next(): Map<String, Any> {
+                val id = reads.incrementAndGet()
+                row["id"] = id
+                row["value"] = if (id == 2) "z".repeat(11 * 1024 * 1024) else "ok"
+                return row
+            }
+        }
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("rows", rows)
+        context.track("first", null)
+        repeat(2) { assertFailsWith<CompletionException> { context.publish().join() } }
+        assertEquals(2, reads.get())
+        assertTrue(requests.isEmpty())
+        assertEquals(1, context.pendingCount)
+        row["value"] = "fixed"
+        context.publish().join()
+        assertEquals("""[{"id":1,"value":"ok"},{"id":2,"value":"fixed"},{"id":3,"value":"ok"}]""", seen.single())
+        assertEquals(3, reads.get())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun iteratorRowSharesOneShotGettersWithOtherProperties() {
+        val reads = AtomicInteger()
+        val bean = MappedItems(reads)
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("rows", listOf(listOf(bean).iterator(), bean))
+        context.track("first", null)
+        context.publish().join()
+        assertEquals("""[[{"items":[1,2]}],{"items":[1,2]}]""", seen.single())
+        assertEquals(1, reads.get())
+    }
+
+    @Test
+    fun iteratorRowRetainsNestedReferencesAndTypesInGoalRetries() {
+        val shared = Identified("x")
+        val row = mutableMapOf<String, Any>()
+        val values = CopyOnWriteArrayList<JsonNode>()
+        val item = Payment(4)
+        val rows = ReusedRows { id ->
+            row["id"] = id
+            row["nested"] = listOf(shared, item, shared).iterator()
+            row
+        }
+        respond = { if (it == 1) 413 else if (it == 3) 401 else 200 }
+        inspect = { json -> json["goals"].last().at("/properties/rows").takeUnless { it.isMissingNode }?.let(values::add) }
+        context.track("first", mapOf("other" to Identified("first")))
+        context.track("second", mapOf("rows" to rows))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        context.publish().join()
+        assertEquals(3, values.size)
+        for ((index, actual) in values.withIndex()) {
+            val id = if (index == 0) 2 else 1
+            assertEquals(listOf(1, 2), actual.map { it["id"].intValue() })
+            assertEquals(id, actual.at("/0/nested/0/id").intValue())
+            assertEquals(id, actual.at("/0/nested/2").intValue())
+            assertEquals(id, actual.at("/1/nested/0").intValue())
+            assertEquals(id, actual.at("/1/nested/2").intValue())
+            assertEquals(4, actual.at("/1/nested/1/amount").intValue())
+        }
+        assertEquals(0, context.pendingCount)
+    }
+
     private class Cart(@get:JsonInclude(JsonInclude.Include.NON_EMPTY) val items: Iterator<Payment>)
 
     @Test
