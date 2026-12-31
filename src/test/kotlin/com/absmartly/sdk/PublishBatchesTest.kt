@@ -636,6 +636,108 @@ class PublishBatchesTest {
     }
 
     @Test
+    fun iteratorRowSharesOneShotGettersWithItsParent() {
+        val reads = AtomicInteger()
+        val bean = MappedItems(reads)
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/goals/0/properties/rows").toString()) }
+        context.track("first", mapOf("rows" to listOf(listOf(listOf(bean).iterator(), bean)).iterator()))
+        context.publish().join()
+        assertEquals("""[[[{"items":[1,2]}],{"items":[1,2]}]]""", seen.single())
+        assertEquals(1, reads.get())
+    }
+
+    @JsonIdentityInfo(generator = ObjectIdGenerators.IntSequenceGenerator::class, property = "id")
+    private class RowWithCell(val cell: MutableItems)
+
+    @Test
+    fun iteratorRowSeparatesReusedCellsInsideIdentities() {
+        val cell = MutableItems(0)
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/goals/0/properties/rows").toString()) }
+        val rows = ReusedRows { id -> RowWithCell(cell.apply { index = id }) }
+        respond = { if (it == 1) 401 else 200 }
+        context.track("first", mapOf("rows" to rows))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        context.publish().join()
+        val expected = """[{"id":1,"cell":{"index":1,"items":[1]}},{"id":2,"cell":{"index":2,"items":[2]}}]"""
+        assertEquals(List(2) { expected }, seen.toList())
+    }
+
+    @Test
+    fun iteratorRowIgnoresLazyFieldMeasuredBeforeTheIterator() {
+        val bean = MutableItems(0)
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("data", listOf(bean, ReusedRows { id -> bean.apply { index = id } }))
+        context.track("first", null)
+        context.publish().join()
+        assertEquals("""[{"index":0,"items":[0]},[{"index":1,"items":[1]},{"index":2,"items":[2]}]]""", seen.single())
+    }
+
+    @Test
+    fun iteratorRowCanReopenOversizedSequenceAfterCorrection() {
+        val seen = CopyOnWriteArrayList<String>()
+        var items = List(3) { "x".repeat(4 shl 20) }
+        val source = sequence { yieldAll(items) }
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("data", listOf(mapOf("items" to source)).iterator())
+        context.track("first", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        assertTrue(requests.isEmpty())
+        items = listOf("small")
+        context.publish().join()
+        assertEquals("""[{"items":["small"]}]""", seen.single())
+        assertEquals(0, context.pendingCount)
+    }
+
+    private class SizedRow(var id: Int, var padding: String) {
+        val items: Sequence<Int> get() = sequenceOf(id)
+    }
+
+    @Test
+    fun iteratorRowKeepsItsOwnLazyFieldsAfterCorrection() {
+        val seen = CopyOnWriteArrayList<String>()
+        val row = SizedRow(0, "")
+        val rows = ReusedRows { index ->
+            row.id = index
+            if (index == 2) row.padding = "z".repeat(11 shl 20)
+            row
+        }
+        inspect = { seen.add(it.at("/goals/0/properties/rows").toString()) }
+        context.track("first", mapOf("rows" to rows))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertTrue(requests.isEmpty())
+        row.padding = "ok"
+        context.publish().join()
+        assertEquals("""[{"id":1,"padding":"","items":[1]},{"id":2,"padding":"ok","items":[2]}]""", seen.single())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @JsonIdentityInfo(generator = ObjectIdGenerators.IntSequenceGenerator::class, property = "id")
+    private class RowWithReferences(val parts: List<Any>)
+
+    @Test
+    fun iteratorRowKeepsMutableMapsBesideNestedReferences() {
+        val cell = mutableMapOf<String, Int>()
+        val shared = Identified("x")
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/attributes/0/value").toString()) }
+        context.setAttribute("data", ReusedRows { index ->
+            cell["value"] = index
+            RowWithReferences(listOf(shared, cell))
+        })
+        context.track("first", mapOf("item" to shared))
+        context.track("second", null)
+        respond = { if (it == 1) 413 else 200 }
+        context.publish().join()
+        val withGoal = """[{"id":2,"parts":[1,{"value":1}]},{"id":3,"parts":[1,{"value":2}]}]"""
+        val alone = """[{"id":1,"parts":[{"id":2,"name":"x"},{"value":1}]},{"id":3,"parts":[2,{"value":2}]}]"""
+        assertEquals(listOf(withGoal, withGoal, alone), seen.toList())
+    }
+
+    @Test
     fun iteratorRowRetainsNestedReferencesAndTypesInGoalRetries() {
         val shared = Identified("x")
         val row = mutableMapOf<String, Any>()
@@ -791,6 +893,33 @@ class PublishBatchesTest {
         source.available = true
         context.publish().join()
         assertEquals("[1,2]", seen.single())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @JsonIdentityInfo(generator = ObjectIdGenerators.IntSequenceGenerator::class, property = "id")
+    private class RowWithDrain(val cell: Any)
+
+    @Test
+    fun iteratorRowKeepsSuccessfulIdentityGettersAcrossInterruption() {
+        val seen = CopyOnWriteArrayList<String>()
+        val attribute = RowFailure()
+        val goal = RowFailure()
+        inspect = {
+            seen.add(it.at("/attributes/0/value/0/0/cell").toString())
+            seen.add(it.at("/goals/0/properties/rows/0/cell/0").toString())
+        }
+        context.setAttribute("rows", listOf(listOf(RowWithDrain(RowDrain()), attribute)).iterator())
+        context.track("first", mapOf("rows" to listOf(RowWithDrain(listOf(RowDrain(), goal))).iterator()))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        assertTrue(requests.isEmpty())
+        attribute.available = true
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        assertTrue(requests.isEmpty())
+        goal.available = true
+        context.publish().join()
+        assertEquals(listOf("[1,2]", "[1,2]"), seen.toList())
         assertEquals(0, context.pendingCount)
     }
 
