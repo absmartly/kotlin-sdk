@@ -968,6 +968,85 @@ class PublishBatchesTest {
         }
     }
 
+    private class RowItem(val product: Int, val quantity: Int, val price: Int, val code: Int)
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_ERR)
+    fun iteratorRowRecoversManySmallFieldsAfterRepeatedFailures() {
+        val gate = RowFailure()
+        val items = List(120_000) { RowItem(it, 1, 25, 3) }
+        val seen = CopyOnWriteArrayList<Int>()
+        inspect = { json ->
+            val received = json.at("/goals/0/properties/rows/0/items")
+            seen.add(received.size())
+            seen.add(received.last()["product"].intValue())
+        }
+        captureErrors { ctx ->
+            ctx.track("cart", mapOf("rows" to listOf(mapOf("items" to items, "gate" to gate)).iterator()))
+            repeat(3) {
+                assertFailsWith<CompletionException> { ctx.publish().join() }
+                assertEquals(1, ctx.pendingCount)
+                assertTrue(requests.isEmpty())
+            }
+            gate.available = true
+            ctx.publish().join()
+            assertEquals(0, ctx.pendingCount)
+        }
+        assertEquals(listOf(listOf("cart")), requests.toList())
+        assertEquals(listOf(items.size, items.lastIndex), seen.toList())
+    }
+
+    @Test
+    fun iteratorRowRetainsAnInitialGetterAfterAnEarlierInsertion() {
+        val later = RowFailure()
+        val header = RowFailure()
+        val row = mutableListOf<Any>(DrainingGetters(), later)
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { json -> seen.add(json.at("/goals/0/properties/rows/0/1/items").toString()) }
+        context.track("first", mapOf("rows" to listOf(row).iterator()))
+        repeat(2) { assertFailsWith<CompletionException> { context.publish().join() } }
+        row.add(0, header)
+        later.available = true
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertTrue(requests.isEmpty())
+        assertEquals(1, context.pendingCount)
+        header.available = true
+        context.publish().join()
+        assertEquals(listOf("[1,2]"), seen.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
+    private class RowSequences(private val gate: RowFailure) {
+        val values: List<Any> get() = listOf(sequenceOf(1).map { it }, sequenceOf(2).map { it }, gate)
+    }
+
+    @Test
+    fun iteratorRowRetriesMultipleSequencesInsideASplitReference() {
+        val gate = RowFailure().apply { available = true }
+        val shared = RowWithDrain(RowSequences(gate))
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { json ->
+            val items = json.at("/goals/0/properties/rows/0/1/cell/values")
+            if (items.isArray) seen.add(items.take(2).toString())
+        }
+        respond = {
+            if (it == 2) gate.available = false
+            if (it == 1) 413 else 200
+        }
+        context.track("first", mapOf("shared" to shared))
+        context.track("second", mapOf("rows" to listOf(listOf(1, shared, 3)).iterator()))
+        repeat(3) {
+            assertFailsWith<CompletionException> { context.publish().join() }
+            assertEquals(1, context.pendingCount)
+        }
+        assertEquals(listOf(listOf("first")), delivered.toList())
+        gate.available = true
+        context.publish().join()
+        assertEquals(listOf("[[1], [2]]"), seen.toList())
+        assertEquals(listOf(listOf("first"), listOf("second")), delivered.toList())
+        assertEquals(0, context.pendingCount)
+    }
+
     @Test
     fun iteratorRowKeepsLaterReadsWhenARebuiltItemFailsEarlier() {
         var earlyFailure = false

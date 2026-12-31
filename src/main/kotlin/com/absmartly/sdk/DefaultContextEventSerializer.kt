@@ -408,28 +408,48 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         }
     }
 
-    private class ReadPositions<K> {
-        private val keys = mutableMapOf<List<Int>, MutableList<K>>()
+    private class ReadPath(private val parts: IntArray) {
+        private val hash = parts.contentHashCode()
 
-        fun record(path: List<Int>, key: K) {
-            keys.getOrPut(path) { ArrayList(1) }.add(key)
+        override fun hashCode() = hash
+        override fun equals(other: Any?) = other is ReadPath && parts.contentEquals(other.parts)
+    }
+
+    private class ReadPositions<K : Any> {
+        private class Reads<K : Any>(var first: K) {
+            var count = 0
+            var rest: MutableList<K>? = null
+
+            fun record(key: K): K? {
+                val index = count++
+                if (index == 0) return first.also { first = key }
+                val remaining = rest ?: ArrayList<K>(1).also { rest = it }
+                if (index <= remaining.size) return remaining.set(index - 1, key)
+                remaining.add(key)
+                return null
+            }
         }
 
-        fun replace(previous: ReadPositions<K>, entries: MutableSet<K>) {
-            if (keys.isEmpty()) return
-            val replaced = mutableSetOf<K>()
-            for ((path, reads) in keys) {
-                val saved = previous.keys.getOrPut(path) { ArrayList(reads.size) }
-                for ((index, key) in reads.withIndex()) {
-                    if (index == saved.size) saved.add(key)
-                    else if (saved[index] != key) replaced.add(saved.set(index, key))
+        private val keys = HashMap<ReadPath, Reads<K>>()
+        private val replaced = mutableSetOf<K>()
+
+        fun record(path: ReadPath, key: K) {
+            val previous = keys.getOrPut(path) { Reads(key) }.record(key)
+            if (previous != null && previous != key) replaced.add(previous)
+        }
+
+        fun finish(entries: MutableSet<K>?) {
+            for (reads in keys.values) {
+                reads.count = 0
+                if (replaced.isNotEmpty()) {
+                    replaced.remove(reads.first)
+                    reads.rest?.forEach { replaced.remove(it) }
                 }
             }
-            if (replaced.isEmpty()) return
-            for (saved in previous.keys.values) {
-                for (key in saved) replaced.remove(key)
+            if (replaced.isNotEmpty()) {
+                entries?.removeAll(replaced)
+                replaced.clear()
             }
-            entries.removeAll(replaced)
         }
     }
 
@@ -439,19 +459,18 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         val fields = ReadPositions<ReplayKey>()
         val identifiers = ReadPositions<ReplayKey>()
 
-        fun retire(pending: ReadValues) {
-            val previous = pending.positions
-            if (previous == null) {
-                pending.positions = this
-                return
-            }
-            if (pending.hasValues) getters.replace(previous.getters, pending.values.keys)
-            if (pending.hasSources) sources.replace(previous.sources, pending.sources.keys)
+        fun finish(pending: ReadValues, failed: Boolean) {
+            getters.finish(if (failed && pending.hasValues) pending.values.keys else null)
+            sources.finish(if (failed && pending.hasSources) pending.sources.keys else null)
             if (pending is IdentityValues) {
-                fields.replace(previous.fields, pending.fields.keys)
-                if (pending.hasIds) identifiers.replace(previous.identifiers, pending.ids.keys)
+                fields.finish(if (failed) pending.fields.keys else null)
+                identifiers.finish(if (failed && pending.hasIds) pending.ids.keys else null)
             }
         }
+    }
+
+    private class RetryValue(val key: Pair<ReplayKey, AnnotatedMember>, private val value: Any?) : Supplier<Any?> {
+        override fun get() = value
     }
 
     private class ReplayValue(
@@ -481,13 +500,23 @@ class DefaultContextEventSerializer : ContextEventSerializer {
         private var root: JsonStreamContext? = null
         private var referenceStart: Int? = null
 
-        fun path(): List<Int> = buildList {
-            var context = checkNotNull(generator).outputContext
+        fun path(): ReadPath {
+            val current = checkNotNull(generator).outputContext
+            var context: JsonStreamContext? = current
+            var size = if (referenceStart == null) 0 else 1
             while (context != null && context !== root) {
-                add(if (context.inArray()) context.entryCount else -context.entryCount - 1)
+                size++
                 context = context.parent
             }
-            referenceStart?.let { add(it) }
+            val parts = IntArray(size)
+            var index = 0
+            context = current
+            while (context != null && context !== root) {
+                parts[index++] = if (context.inArray()) context.entryCount else -context.entryCount - 1
+                context = context.parent
+            }
+            referenceStart?.let { parts[index] = it }
+            return ReadPath(parts)
         }
 
         fun writeReference(reference: Reference, nested: JsonGenerator, provider: SerializerProvider) {
@@ -510,11 +539,16 @@ class DefaultContextEventSerializer : ContextEventSerializer {
 
         fun saved(key: Pair<ReplayKey, AnnotatedMember>, read: () -> Any?): Supplier<Any?> {
             val current = values
+            val retry = resumed[scope]
             val saved = current[key] ?: run {
                 val value = read()
-                Supplier { value }.also { current[key] = it }
+                val result = if (retry == null) Supplier { value } else RetryValue(key, value)
+                current[key] = result
+                result
             }
-            if (current === savedValues) visited?.add(key) else resumed[scope]?.getters?.record(path(), key)
+            if (current === savedValues) visited?.add(key)
+            else if (saved is RetryValue) retry?.getters?.record(path(), saved.key)
+            else if (saved is RowValue) retry?.getters?.record(path(), key)
             return saved
         }
 
@@ -582,7 +616,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
             if (pending.hasSources) pending.sources.entries.removeIf { (key, source) ->
                 key.get() == null || records.history(source).needsReopen
             }
-            resumed[pending] = RowReads()
+            resumed[pending] = pending.positions ?: RowReads().also { pending.positions = it }
             pending.identity?.let { resume(it) }
         }
 
@@ -632,6 +666,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
             provider.setAttribute(key, this)
             generator = gen
             root = gen.outputContext
+            var failed = false
             try {
                 val serializer = provider.findValueSerializer(value.javaClass, property)
                 val output = gen.outputTarget as? LimitedOutput
@@ -648,7 +683,7 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 if (generateSequence<Throwable>(error) { it.cause }.none { it is PublishSizeLimit }) {
                     retireUnused(complete = false)
                 }
-                resumed.forEach { (pending, used) -> used.retire(pending) }
+                failed = true
                 throw error
             } finally {
                 row = null
@@ -656,10 +691,11 @@ class DefaultContextEventSerializer : ContextEventSerializer {
                 root = null
                 visited = null
                 provider.setAttribute(key, parent)
+                resumed.forEach { (pending, used) -> used.finish(pending, failed) }
+                resumed.clear()
                 records.finish(reads)
                 if (encoded != null) savedValues.clear()
                 reads.clear()
-                resumed.clear()
                 sources.values.removeIf { records.history(it).failure != null }
             }
         }
