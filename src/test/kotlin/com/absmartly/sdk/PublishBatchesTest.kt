@@ -692,6 +692,62 @@ class PublishBatchesTest {
         assertEquals(0, context.pendingCount)
     }
 
+    @JsonIdentityInfo(generator = ObjectIdGenerators.IntSequenceGenerator::class, property = "id")
+    private class RowWithSequence(val items: Sequence<Any>)
+
+    @Test
+    fun iteratorRowReopensFailedIdentitySourceAfterSplit() {
+        var down = false
+        val shared = RowWithSequence(sequence {
+            check(!down)
+            yield(1)
+        })
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/goals/0/properties/rows/0/items").toString()) }
+        respond = {
+            down = true
+            if (it == 1) 413 else 200
+        }
+        context.track("first", mapOf("rows" to shared))
+        context.track("second", mapOf("rows" to listOf(shared).iterator()))
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertEquals(1, context.pendingCount)
+        context.track("new", null)
+        down = false
+        respond = { 200 }
+        context.publish().join()
+        assertEquals("[1]", seen.last())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun iteratorRowContinuesDrainingSequenceAfterElementFailure() {
+        val gate = RowFailure()
+        val queue = ArrayDeque(listOf(1, 2, gate, 4))
+        val source = sequence { while (queue.isNotEmpty()) yield(queue.removeFirst()) }
+        val seen = CopyOnWriteArrayList<List<String>>()
+        inspect = { json -> seen.add(json.at("/attributes/0/value/0/items").map { it["data"]?.asText() ?: it.asText() }) }
+        context.setAttribute("data", listOf(RowWithSequence(source)).iterator())
+        context.track("first", null)
+        assertFailsWith<CompletionException> { context.publish().join() }
+        assertTrue(requests.isEmpty())
+        gate.available = true
+        context.publish().join()
+        assertEquals(listOf("1", "2", "42", "4"), seen.single())
+        assertEquals(0, context.pendingCount)
+    }
+
+    @Test
+    fun iteratorRowSharesTheLatestLazyGetterWithItsParent() {
+        val bean = MutableItems(0)
+        val seen = CopyOnWriteArrayList<String>()
+        inspect = { seen.add(it.at("/goals/0/properties/rows/0/1").toString()) }
+        val rows = ReusedRows { id -> bean.apply { index = id } }
+        context.track("first", mapOf("rows" to listOf(listOf(rows, bean)).iterator()))
+        context.publish().join()
+        assertEquals("""{"index":2,"items":[2]}""", seen.single())
+    }
+
     private class SizedRow(var id: Int, var padding: String) {
         val items: Sequence<Int> get() = sequenceOf(id)
     }
